@@ -1,0 +1,103 @@
+name: PLE Cloud Dev-Set Evaluation (Power-Off Runner)
+
+# Runs `kit check` and sharded `eval/run.py` across the 29 PLE public dev tasks on
+# GitHub's 16 GB RAM / 75+ GB SSD cloud runners while your local workstation is powered off!
+#
+# Required Repository Secrets (Settings -> Secrets and variables -> Actions):
+#   - HF_TOKEN            : Hugging Face read token (`andrev`, approved for google/physical-engineerings-last-exam)
+#   - GCP_SA_KEY_JSON     : Google Cloud Service Account JSON with Vertex AI User role (for official google-cloud/<id> runs)
+#   - VERTEXAI_PROJECT    : Your Google Cloud project ID
+
+on:
+  workflow_dispatch:
+    inputs:
+      tasks:
+        description: "Comma-separated dev task IDs (leave 'fast-checks' for 4 fast structural/electrical check tasks, or 'all' for all 29)"
+        required: false
+        default: "wind-diaphragm-shear,seismic-diaphragm-shear,roof-deck-design,cooling-water-flush-plan"
+      run_kit_check:
+        description: "Run `python -m kit check` before evaluation"
+        type: boolean
+        default: true
+
+jobs:
+  ple-cloud-eval:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Free ~55 GB additional runner disk space for PLE Docker images
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+          docker-images: false
+
+      - name: Checkout harness repository
+        uses: actions/checkout@v4
+        with:
+          path: my-harness
+
+      - name: Clone official google-research/ple evaluation kit
+        run: git clone --depth 1 https://github.com/google-research/ple.git ple-kit
+
+      - name: Install uv and Harbor 0.20.0
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
+      - name: Install Harbor CLI with websockets
+        run: uv tool install harbor==0.20.0 --with websockets
+
+      - name: Authenticate Google Cloud Vertex AI & start official model_proxy
+        env:
+          GCP_SA_KEY_JSON: ${{ secrets.GCP_SA_KEY_JSON }}
+          VERTEXAI_PROJECT: ${{ secrets.VERTEXAI_PROJECT }}
+        run: |
+          if [ -z "$GCP_SA_KEY_JSON" ] || [ -z "$VERTEXAI_PROJECT" ]; then
+            echo "::error::Set GCP_SA_KEY_JSON and VERTEXAI_PROJECT secrets in GitHub Settings -> Secrets -> Actions"
+            exit 1
+          fi
+          printf '%s' "$GCP_SA_KEY_JSON" > /tmp/gcp_sa.json
+          export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp_sa.json
+          PROXY_KEY=$(openssl rand -hex 24)
+          echo "::add-mask::$PROXY_KEY"
+          echo "MODEL_PROXY_URL=http://localhost:4000" > ple-kit/local.env
+          echo "MODEL_PROXY_KEY=$PROXY_KEY" >> ple-kit/local.env
+          echo "HF_TOKEN=${{ secrets.HF_TOKEN }}" >> ple-kit/local.env
+          MODEL_PROXY_KEY="$PROXY_KEY" VERTEXAI_PROJECT="$VERTEXAI_PROJECT" \
+            nohup bash ple-kit/kit/model_proxy/start.sh > /tmp/model_proxy.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:4000/health >/dev/null 2>&1 || curl -s http://127.0.0.1:4000/v1/models >/dev/null 2>&1; then
+              echo "model_proxy ready"
+              break
+            fi
+            sleep 2
+          done
+
+      - name: Run official `kit check`
+        if: ${{ inputs.run_kit_check }}
+        run: |
+          cd ple-kit
+          GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp_sa.json \
+            uv run python -m kit check ../my-harness --env-file local.env
+
+      - name: Run PLE dev-set evaluation & export artifacts/
+        run: |
+          cd ple-kit
+          TASK_ARG=""
+          if [ "${{ inputs.tasks }}" != "all" ] && [ -n "${{ inputs.tasks }}" ]; then
+            TASK_ARG="--tasks ${{ inputs.tasks }}"
+          fi
+          GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp_sa.json \
+            uv run python eval/run.py ../my-harness --env-file local.env --out runs/cloud-eval $TASK_ARG
+
+      - name: Upload evaluation logs, scores, and exported artifacts/
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ple-cloud-eval-artifacts-${{ github.run_id }}
+          path: |
+            my-harness/artifacts/
+            ple-kit/runs/cloud-eval/results.json
+            ple-kit/runs/cloud-eval/export.json
+          retention-days: 30
