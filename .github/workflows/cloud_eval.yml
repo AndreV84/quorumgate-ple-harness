@@ -195,7 +195,7 @@ jobs:
               else:
                   targets = [base]
               stream = bool(raw.get("stream", False))
-              cands = [(s, tm) for tm in targets for s in _slots(tm, 12)]
+              cands = [(s, tm) for tm in targets for s in _slots(tm, len(KEYS))]
               if not stream:
                   read_sec = 45.0 if (not raw.get("tools") and int(raw.get("max_completion_tokens") or raw.get("max_tokens") or 2048) <= 1024) else 240.0
                   async with httpx.AsyncClient(timeout=httpx.Timeout(read_sec, connect=10.0)) as cl:
@@ -341,9 +341,6 @@ jobs:
           mkdir -p ple-kit/runs/cloud-eval/diagnostics/agents
           if [ -f /tmp/model_proxy.log ]; then
             cp /tmp/model_proxy.log ple-kit/runs/cloud-eval/diagnostics/model_proxy.log || true
-          fi
-          if [ -d "$HOME/.cache/plebench" ]; then
-            cp -r "$HOME/.cache/plebench" ple-kit/runs/cloud-eval/diagnostics/plebench-cache || true
           fi
           for agent_dir in ple-kit/runs/cloud-eval/attempt*/jobs/dev/*/agent; do
             if [ -d "$agent_dir" ]; then

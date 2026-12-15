@@ -109,12 +109,17 @@ class ParetoRoleAgent(be.Agent):
         if self.effort or self.turn_index == 0:
             self.effort = {"reasoning_effort": _cap_effort(level)}
 
-    async def complete(self, head: str = "") -> Any:
+    async def complete(
+        self,
+        tool_choice: str = "auto",
+        reserve: float | None = None,
+        head: str | None = None,
+    ) -> Any:
         self.turn_index += 1
         if self.adaptive_worker and self.effort:
             target_eff = DISCOVERY_EFFORT if self.turn_index <= DISCOVERY_TURNS else SYNTH_EFFORT
             self.effort = {"reasoning_effort": target_eff}
-        return await super().complete(head=head)
+        return await super().complete(tool_choice=tool_choice, reserve=reserve, head=head)
 
     async def run_phase(
         self,
@@ -159,6 +164,16 @@ class ParetoRoleAgent(be.Agent):
                 return ans
 
             over_turn_cap = max_turns is not None and phase_turns > max_turns
+            if over_turn_cap and self.messages and self.messages[-1].get("role") != "user":
+                self.messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Turn budget for {self.role} phase reached. Do NOT call any tools; "
+                            "reply now with your complete structured response based on the findings above."
+                        ),
+                    }
+                )
             try:
                 if over_turn_cap:
                     reply = await self.complete(tool_choice="none", head=head)
