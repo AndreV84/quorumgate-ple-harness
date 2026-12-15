@@ -41,6 +41,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: my-harness
+          fetch-depth: 0
 
       - name: Clone official google-research/ple evaluation kit
         run: git clone --depth 1 https://github.com/google-research/ple.git ple-kit
@@ -51,7 +52,12 @@ jobs:
           enable-cache: false
 
       - name: Install Harbor CLI with websockets
-        run: uv tool install harbor==0.20.0 --with websockets
+        run: |
+          uv tool install harbor==0.20.0 --with websockets
+          echo "$(uv tool dir --bin)" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$(uv tool dir --bin):$HOME/.local/bin:$PATH"
+          harbor --version
 
       - name: "Start model_proxy (Mode 1 AI Studio or Mode 2 Vertex AI)"
         env:
@@ -77,10 +83,10 @@ jobs:
             echo "Using Mode 2: Vertex AI official model_proxy"
             printf '%s' "$GCP_SA_KEY_JSON" > /tmp/gcp_sa.json
             export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp_sa.json
-            MODEL_PROXY_KEY="$PROXY_KEY" VERTEXAI_PROJECT="$VERTEXAI_PROJECT" \
-              nohup bash ple-kit/kit/model_proxy/start.sh > /tmp/model_proxy.log 2>&1 &
+            env -u RUNNER_TRACKING_ID MODEL_PROXY_KEY="$PROXY_KEY" VERTEXAI_PROJECT="$VERTEXAI_PROJECT" \
+              nohup bash ple-kit/kit/model_proxy/start.sh > /tmp/model_proxy.log 2>&1 < /dev/null &
           elif [ -n "$GEMINI_API_KEYS" ]; then
-            echo "Using Mode 1: $0 AI Studio rotating proxy"
+            echo 'Using Mode 1: $0 AI Studio rotating proxy'
             cat << 'PYEOF' > /tmp/ple_aistudio_proxy.py
           import asyncio, hmac, json, os, re, time
           import httpx, uvicorn
@@ -154,19 +160,26 @@ jobs:
               stream = bool(raw.get("stream", False))
               cands = [(s, tm) for tm in targets for s in _slots(len(KEYS))]
               if not stream:
-                  async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0)) as cl:
+                  read_sec = 45.0 if (not raw.get("tools") and int(raw.get("max_completion_tokens") or raw.get("max_tokens") or 2048) <= 1024) else 240.0
+                  async with httpx.AsyncClient(timeout=httpx.Timeout(read_sec, connect=10.0)) as cl:
                       last = "no keys"
                       for s, tm in cands:
+                          r = None
+                          d = None
                           try:
                               r = await cl.post(URL, headers={"Authorization": f"Bearer {KEYS[s]}", "Content-Type": "application/json"}, json=_clean(raw, tm))
                               if r.status_code == 200:
-                                  d = r.json(); d["model"] = req_model; return JSONResponse(200, d)
-                              if r.status_code in (401, 403): _dead.add(s)
-                              elif r.status_code in (429, 500, 503): _cd[s] = time.time() + 60.0
-                              last = f"HTTP {r.status_code}"
-                          except Exception as e:
-                              _cd[s] = time.time() + 60.0; last = type(e).__name__
-                          await asyncio.sleep(0.25)
+                                  d = r.json()
+                              else:
+                                  if r.status_code in (401, 403): _dead.add(s)
+                                  elif r.status_code in (429, 500, 503): _cd[s] = time.time() + 30.0
+                                  last = f"HTTP {r.status_code}"
+                          except (httpx.HTTPError, ValueError) as e:
+                              _cd[s] = time.time() + 30.0; last = type(e).__name__
+                          if d is not None:
+                              d["model"] = req_model
+                              return JSONResponse(content=d, status_code=200)
+                          await asyncio.sleep(0.4)
                       raise HTTPException(502, f"Upstreams failed: {last}")
               cl = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=15.0))
               chosen = None; last = "no keys"
@@ -176,11 +189,11 @@ jobs:
                       if r.status_code == 200: chosen = r; break
                       await r.aread(); await r.aclose()
                       if r.status_code in (401, 403): _dead.add(s)
-                      elif r.status_code in (429, 500, 503): _cd[s] = time.time() + 60.0
+                      elif r.status_code in (429, 500, 503): _cd[s] = time.time() + 30.0
                       last = f"HTTP {r.status_code}"
-                  except Exception as e:
-                      _cd[s] = time.time() + 60.0; last = type(e).__name__
-                  await asyncio.sleep(0.25)
+                  except (httpx.HTTPError, ValueError) as e:
+                      _cd[s] = time.time() + 30.0; last = type(e).__name__
+                  await asyncio.sleep(0.4)
               if chosen is None:
                   await cl.aclose(); raise HTTPException(502, f"Stream upstreams failed: {last}")
               async def gen():
@@ -190,7 +203,7 @@ jobs:
                           if line.startswith("data: ") and line != "data: [DONE]":
                               try:
                                   obj = json.loads(line[6:]); obj["model"] = req_model
-                                  yield f"data: {json.dumps(obj)}\n\n".encode(); continue
+                                  yield f"data: {json.dumps(obj, ensure_ascii=False)}\n".encode("utf-8"); continue
                               except Exception: pass
                           yield f"{line}\n".encode()
                   finally:
@@ -203,7 +216,7 @@ jobs:
             uv venv /tmp/proxy-venv
             uv pip install --python /tmp/proxy-venv/bin/python fastapi uvicorn httpx
             /tmp/proxy-venv/bin/python -m py_compile /tmp/ple_aistudio_proxy.py
-            MODEL_PROXY_KEY="$PROXY_KEY" nohup /tmp/proxy-venv/bin/python /tmp/ple_aistudio_proxy.py > /tmp/model_proxy.log 2>&1 &
+            env -u RUNNER_TRACKING_ID MODEL_PROXY_KEY="$PROXY_KEY" nohup /tmp/proxy-venv/bin/python /tmp/ple_aistudio_proxy.py > /tmp/model_proxy.log 2>&1 < /dev/null &
           else
             echo "::error::Set GEMINI_API_KEYS (Mode 1) or GCP_SA_KEY_JSON + VERTEXAI_PROJECT (Mode 2) in GitHub Secrets"
             exit 1
@@ -216,6 +229,26 @@ jobs:
             fi
             sleep 2
           done
+
+          PY_BIN="python3"
+          if [ -x /tmp/proxy-venv/bin/python ]; then
+            PY_BIN="/tmp/proxy-venv/bin/python"
+          fi
+          PROXY_KEY_CHECK="$PROXY_KEY" "$PY_BIN" - << 'PYCHECK' || { tail -n 50 /tmp/model_proxy.log || true; exit 1; }
+          import json, os, urllib.request
+          url = "http://127.0.0.1:4000/v1/chat/completions"
+          hdr = {"Content-Type": "application/json", "Authorization": f"Bearer {os.environ['PROXY_KEY_CHECK']}"}
+          req = urllib.request.Request(url, json.dumps({"model": "gemini-4-hydrogen", "messages": [{"role": "user", "content": "Reply OK"}], "max_completion_tokens": 64, "stream": False}).encode(), hdr)
+          with urllib.request.urlopen(req, timeout=120) as r:
+              body = json.loads(r.read())
+              assert r.status == 200 and body["choices"][0]["message"], body
+          print("Mode 1/2 non-stream self-check PASS")
+          req_s = urllib.request.Request(url, json.dumps({"model": "gemini-4-hydrogen", "messages": [{"role": "user", "content": "Reply OK"}], "max_completion_tokens": 64, "stream": True}).encode(), hdr)
+          with urllib.request.urlopen(req_s, timeout=120) as r:
+              raw_sse = r.read().decode("utf-8", errors="replace")
+              assert r.status == 200 and "data: " in raw_sse, raw_sse[:200]
+          print("Mode 1/2 stream self-check PASS")
+          PYCHECK
 
       - name: Run official `kit check`
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_kit_check }}
@@ -238,6 +271,17 @@ jobs:
           fi
           uv run python eval/run.py ../my-harness --env-file local.env --out runs/cloud-eval $TASK_ARG
 
+      - name: Stage scrubbed diagnostics for artifact upload
+        if: always()
+        run: |
+          mkdir -p ple-kit/runs/cloud-eval/diagnostics
+          if [ -f /tmp/model_proxy.log ]; then
+            cp /tmp/model_proxy.log ple-kit/runs/cloud-eval/diagnostics/model_proxy.log || true
+          fi
+          if [ -d "$HOME/.cache/plebench" ]; then
+            cp -r "$HOME/.cache/plebench" ple-kit/runs/cloud-eval/diagnostics/plebench-cache || true
+          fi
+
       - name: Upload evaluation logs, scores, and exported artifacts/
         if: always()
         uses: actions/upload-artifact@v4
@@ -247,4 +291,5 @@ jobs:
             my-harness/artifacts/
             ple-kit/runs/cloud-eval/results.json
             ple-kit/runs/cloud-eval/export.json
+            ple-kit/runs/cloud-eval/diagnostics/
           retention-days: 30
