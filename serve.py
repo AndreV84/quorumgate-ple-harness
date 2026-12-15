@@ -23,6 +23,7 @@ verification and a Pareto-optimal `reasoning_effort` schedule:
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 from typing import Any
@@ -30,6 +31,7 @@ from typing import Any
 import base_engine as be
 import taskbridge
 
+be.RETRY_WAITS = (4, 8, 16, 30, 45, 60, 90)
 MAX_EFFORT_MODELS = be.MAX_EFFORT_MODELS
 
 
@@ -45,8 +47,12 @@ PLAN_EFFORT = _cap_effort(os.environ.get("PLAN_EFFORT", "medium"))
 DISCOVERY_EFFORT = _cap_effort(os.environ.get("DISCOVERY_EFFORT", "low"))
 SYNTH_EFFORT = _cap_effort(os.environ.get("SYNTH_EFFORT", be.EFFORT))
 VERIFY_EFFORT = _cap_effort(os.environ.get("VERIFY_EFFORT", be.EFFORT))
-DISCOVERY_TURNS = int(os.environ.get("DISCOVERY_TURNS", "3"))
-MAX_FIX_ROUNDS = int(os.environ.get("MAX_FIX_ROUNDS", "2"))
+DISCOVERY_TURNS = int(os.environ.get("DISCOVERY_TURNS", "2"))
+MAX_PLANNER_TURNS = int(os.environ.get("MAX_PLANNER_TURNS", "2"))
+MAX_WORKER_TURNS = int(os.environ.get("MAX_WORKER_TURNS", "14"))
+MAX_VERIFY_TURNS = int(os.environ.get("MAX_VERIFY_TURNS", "2"))
+MAX_REPAIR_TURNS = int(os.environ.get("MAX_REPAIR_TURNS", "4"))
+MAX_FIX_ROUNDS = int(os.environ.get("MAX_FIX_ROUNDS", "1"))
 
 PLAN_SHARE = 0.10
 VERIFY_SHARE = 0.22
@@ -54,24 +60,25 @@ MIN_PHASE_SEC = 120.0
 
 PLANNER_SYSTEM = """You are the Lead Principal Engineer planning a physical-engineering deliverable in a Linux container ({workdir}) with no internet access.{mcp}
 
-Inspect the workspace files using read-only commands (`ls`, `read_file`, MCP inspection) — DO NOT create or modify any project deliverable files yet.
-Reply with a concise, structured Engineering Execution & Verification Ledger containing:
-1. `[DELIVERABLE PATHS & FORMATS]`: Every required output path, schema, sheet/section name, and binary/office format.
-2. `[HARD CONSTRAINTS G=1]`: Every safety factor, code limit, dimensional/capacity bound, clash/clearance rule, and feasibility constraint (violating even ONE hard constraint sets G=0 and caps score at 0.4!).
-3. `[COMPUTATION & UNIT PLAN]`: Exact governing equations, SI/imperial unit conversions, and how to verify them with Python (`sympy`, `scipy`, `numpy`)."""
+Inspect the workspace in 1-2 batched `bash` commands (`find`, `task.md`, template filenames/headers, and MCP tools if any) — NEVER run many single-file calls, and DO NOT create or modify any project deliverable files yet.
+Reply concisely with a structured Engineering Execution & Verification Ledger containing:
+1. `[WORKSPACE INVENTORY]`: Key input file paths, templates, and reference manuals already discovered (so the Worker does NOT re-run `ls`/`find`).
+2. `[DELIVERABLE PATHS & FORMATS]`: Every required output path (including exact `.zip`/`.xlsx`/`.ifc`/`.docx`/`.py` path), schema, sheet/section name, and format.
+3. `[HARD CONSTRAINTS G=1]`: Every safety factor, code limit, dimensional/capacity bound, clash/clearance rule, and feasibility constraint (violating even ONE hard constraint sets G=0 and caps score at 0.4!).
+4. `[COMPUTATION & UNIT PLAN]`: Exact governing equations, SI/imperial unit conversions, and Python (`sympy`, `scipy`, `numpy`) check plan."""
 
 VERIFIER_SYSTEM = """You are an independent Principal Engineering Peer Reviewer auditing deliverables in a Linux container ({workdir}).{mcp}
 
 You have a clean context containing ONLY the original task, the `[HARD CONSTRAINTS G=1]` ledger, and the Worker's summary.
 Rules:
-1. Open and inspect EVERY declared deliverable file (and MCP state if applicable). Do NOT modify deliverable files yourself.
-2. Run independent Python (`python3 -c ...` with `numpy`/`scipy`/`sympy` if installed in container) checks via `bash` to re-verify:
+1. Run 1 comprehensive Python audit script via `bash` (plus `read_file` if needed) to verify:
+   - Exact deliverable path existence, non-empty valid formatting (zip/xlsx/docx/pdf/json/csv/dxf/ifc), and required archive contents,
    - 100% of hard safety & feasibility constraints (`G=1`),
-   - Unit conversions (kN vs N, MPa vs Pa, mm vs m, kVA vs W, etc.),
-   - File existence, non-empty valid formatting (xlsx/docx/pdf/json/csv/dxf), and completeness of every requested item.
-3. Fail-closed gate: ONLY if 100% of deliverables exist in the exact requested format AND every hard constraint holds with zero numerical/unit discrepancies, reply with the single word:
+   - Unit conversions (kN vs N, MPa vs Pa, mm vs m, kVA vs W, psf vs kPa, etc.).
+   Do NOT modify deliverable files yourself.
+2. Fail-closed gate: ONLY if 100% of deliverables exist in the exact requested format AND every hard constraint holds with zero numerical/unit discrepancies, reply with the single word:
 PASS
-Otherwise, reply with a numbered list of concrete, actionable defects (exact file path, constraint violated, expected vs actual number/unit)."""
+Otherwise, immediately reply with a numbered list of concrete, actionable defects (exact file path, constraint violated, expected vs actual number/unit)."""
 
 
 READ_ONLY_BUILTIN_NAMES = {"bash", "read_file"}
@@ -117,6 +124,7 @@ class ParetoRoleAgent(be.Agent):
         stop_when_left_sec: float,
         record_final: bool,
         existing_messages: list[dict[str, Any]] | None = None,
+        max_turns: int | None = None,
     ) -> str:
         mcp_desc = await self.connect_mcp()
         left = self.session.time_left()
@@ -140,22 +148,32 @@ class ParetoRoleAgent(be.Agent):
             self.messages = existing_messages
 
         nudges, head = 0, ""
+        phase_turns = 0
         while True:
+            phase_turns += 1
             left = self.session.time_left()
             if left is not None and left < self.finish_margin:
                 ans = await self.finish(f"Phase {self.role} time budget reached.")
                 if record_final and ans:
                     self.session.final_message = ans
                 return ans
+
+            over_turn_cap = max_turns is not None and phase_turns > max_turns
             try:
-                reply = await self.complete(head=head)
-            except be.OutOfTime:
-                ans = await self.finish("Time budget reached while waiting on model.")
-                if record_final and ans:
-                    self.session.final_message = ans
-                return ans
-            except be.CutOff:
-                ans = await self.finish("Step deadline reached.")
+                if over_turn_cap:
+                    reply = await self.complete(tool_choice="none", head=head)
+                else:
+                    reply = await self.complete(head=head)
+            except (be.OutOfTime, be.CutOff, be.openai.APIError, be.StreamCut) as exc:
+                await self.session.log(
+                    f"[quorumgate] model error in {self.role}: {type(exc).__name__}: {str(exc)[:240]}"
+                )
+                ans = await self.finish(f"Phase {self.role} interrupted by model error ({type(exc).__name__}).")
+                if not ans and record_final:
+                    ans = (
+                        self.session.final_message
+                        or "Completed available engineering steps prior to upstream model rate limit; see workspace deliverables."
+                    )
                 if record_final and ans:
                     self.session.final_message = ans
                 return ans
@@ -166,6 +184,15 @@ class ParetoRoleAgent(be.Agent):
             text = be.visible(head + reply.text)
             if record_final and text:
                 self.session.final_message = text
+
+            if over_turn_cap:
+                if not text and record_final:
+                    text = (
+                        self.session.final_message
+                        or "Completed engineering phase within turn budget; see workspace deliverables."
+                    )
+                    self.session.final_message = text
+                return text or (self.session.final_message if record_final else "")
 
             if not reply.calls:
                 if be.visible(reply.text) and reply.finish == "length":
@@ -204,6 +231,10 @@ class ParetoRoleAgent(be.Agent):
             if left is not None:
                 rem_phase = max(0, int((left - self.finish_margin) // 60))
                 self.messages[-1]["content"] += f"\n[{rem_phase} minutes left in {self.role} phase]"
+            if max_turns is not None and phase_turns == max_turns - 1 and self.role in ("worker", "repair"):
+                self.messages[-1]["content"] += (
+                    "\n[FINAL TOOL TURN IN THIS PHASE: write/update all deliverable files on disk NOW before concluding.]"
+                )
             if self.prompt_tokens > self.compact_at():
                 await self.compact()
 
@@ -217,7 +248,7 @@ def _is_short_smoke_task(session: taskbridge.Session) -> bool:
     return False
 
 
-async def solve(session: taskbridge.Session) -> str:
+async def _solve_impl(session: taskbridge.Session) -> str:
     print(
         f"[quorumgate-pareto-verify] workdir={session.workdir} model={be.MODEL} mcp={len(session.mcp_servers)}",
         file=sys.stderr,
@@ -250,6 +281,7 @@ async def solve(session: taskbridge.Session) -> str:
         user_prompt=session.instruction,
         stop_when_left_sec=plan_stop,
         record_final=False,
+        max_turns=MAX_PLANNER_TURNS,
     )
     await session.log(f"[planner ledger]\n{ledger[:1200]}")
 
@@ -261,8 +293,11 @@ async def solve(session: taskbridge.Session) -> str:
         "## MANDATORY EXECUTION & HARD-CONSTRAINT LEDGER (PRESERVED VERBATIM)\n"
         f"{ledger}\n"
         "---\n"
-        "Execute all calculations via code (`python3`), verify units and every `[HARD CONSTRAINTS G=1]` item, "
-        "write all deliverables at their exact requested paths/formats, and re-open each deliverable to confirm."
+        "Execution discipline:\n"
+        "1. Use the Planner's `[WORKSPACE INVENTORY]` directly — do NOT re-run redundant `ls`/`find` commands.\n"
+        "2. Batch data extraction and engineering calculations into comprehensive Python scripts (`python3`).\n"
+        "3. Write a complete, valid first version of EVERY required deliverable (including any `.zip`/`.xlsx`/`.ifc`/`.docx`/`.py`) "
+        "to its exact target path by Turn 5, then refine and re-verify in place."
     )
     worker = ParetoRoleAgent(
         session,
@@ -276,6 +311,7 @@ async def solve(session: taskbridge.Session) -> str:
         user_prompt=worker_prompt,
         stop_when_left_sec=work_stop,
         record_final=True,
+        max_turns=MAX_WORKER_TURNS,
     )
 
     # 3. Fresh-Context Hard-Constraint Verifier (`G=1` Fail-Closed Audit, up to `MAX_FIX_ROUNDS`)
@@ -302,6 +338,7 @@ async def solve(session: taskbridge.Session) -> str:
             user_prompt=ver_prompt,
             stop_when_left_sec=ver_stop,
             record_final=False,
+            max_turns=MAX_VERIFY_TURNS,
         )
         await session.log(f"[verifier round {fix_round}] {verdict[:1200]}")
 
@@ -314,6 +351,7 @@ async def solve(session: taskbridge.Session) -> str:
             break
 
         # Repair round in Worker's conversation with high synthesis effort
+        worker.role = "repair"
         worker.adaptive_worker = False
         worker._set_effort(SYNTH_EFFORT)
         worker.messages.append(
@@ -334,11 +372,25 @@ async def solve(session: taskbridge.Session) -> str:
                 stop_when_left_sec=float(be.FINISH_MARGIN_SEC),
                 record_final=True,
                 existing_messages=worker.messages,
+                max_turns=MAX_REPAIR_TURNS,
             )
             or summary
         )
 
     return summary or session.final_message
+
+
+async def solve(session: taskbridge.Session) -> str:
+    try:
+        return await _solve_impl(session)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        try:
+            await session.log(f"[quorumgate] unhandled error in solve(): {type(exc).__name__}: {str(exc)[:300]}")
+        except Exception:
+            pass
+        return session.final_message or "Execution interrupted; partial deliverables preserved on disk."
 
 
 if __name__ == "__main__":

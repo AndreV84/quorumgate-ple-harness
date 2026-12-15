@@ -111,22 +111,54 @@ jobs:
               if not a.startswith("Bearer ") or not hmac.compare_digest(a[7:].strip(), PROXY_KEY):
                   raise HTTPException(status_code=401, detail="Unauthorized")
 
-          def _slots(limit=8):
+          def _slots(tm, limit=12):
               global _idx
               now = time.time()
               h, c = [], []
               for off in range(len(KEYS)):
                   s = (_idx + off) % len(KEYS)
                   if s in _dead: continue
-                  (h if _cd.get(s, 0.0) <= now else c).append(s)
+                  exp = _cd.get((s, tm), 0.0)
+                  (h if exp <= now else c).append((exp, s))
               if KEYS: _idx = (_idx + 1) % len(KEYS)
-              return (h + c)[:limit]
+              c.sort(key=lambda x: x[0])
+              return ([s for _, s in h] + [s for _, s in c])[:limit]
+
+          def _mark_err(s, tm, code, body_txt=""):
+              low = body_txt.lower()
+              if code in (401, 403) or (code == 400 and "api key" in low):
+                  _dead.add(s)
+              elif code == 429 and ("per day" in low or "free_tier_requests" in low):
+                  _cd[(s, tm)] = time.time() + 36000.0
+              elif code == 429:
+                  _cd[(s, tm)] = time.time() + 65.0
+              elif code in (500, 502, 503, 504):
+                  _cd[(s, tm)] = time.time() + 20.0
+
+          def _parse_err_json(body_txt):
+              try:
+                  obj = json.loads(body_txt)
+                  if isinstance(obj, list) and obj:
+                      obj = obj[0]
+                  if isinstance(obj, dict):
+                      return obj
+              except Exception:
+                  pass
+              return {"error": {"message": body_txt[:500], "type": "invalid_request_error"}}
 
           def _clean(raw: dict, model: str) -> dict:
               b = dict(raw)
               b["model"] = model
-              if b.get("reasoning_effort") in ("max", "xhigh"): b["reasoning_effort"] = "high"
-              if "max_completion_tokens" in b: b["max_completion_tokens"] = min(int(b["max_completion_tokens"]), 16384)
+              if model.startswith("gemma-"):
+                  b.pop("reasoning_effort", None)
+                  if "max_completion_tokens" in b:
+                      val = int(b.pop("max_completion_tokens"))
+                      b["max_tokens"] = min(val, 8192)
+                  elif "max_tokens" in b:
+                      b["max_tokens"] = min(int(b["max_tokens"]), 8192)
+              else:
+                  if b.get("reasoning_effort") in ("max", "xhigh"): b["reasoning_effort"] = "high"
+                  if "max_completion_tokens" in b: b["max_completion_tokens"] = min(int(b["max_completion_tokens"]), 16384)
               msgs = []
               for m in b.get("messages", []):
                   mc = dict(m)
@@ -139,7 +171,7 @@ jobs:
 
           @app.get("/health")
           def health():
-              return {"ok": True, "keys": len(KEYS), "dead": len(_dead)}
+              return {"ok": True, "keys": len(KEYS), "dead": len(_dead), "cooled": len(_cd)}
 
           @app.get("/v1/models")
           def models(request: Request):
@@ -156,44 +188,68 @@ jobs:
               low = req_model.strip().lower()
               is_judge = low.endswith("-judge")
               base = low[:-6] if is_judge else low
-              targets = [base] if not is_judge else ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+              if is_judge:
+                  targets = ["gemma-4-26b-a4b-it", "gemini-3.5-flash-lite"]
+              elif base == "gemma-4-26b":
+                  targets = ["gemma-4-26b-a4b-it"]
+              else:
+                  targets = [base]
               stream = bool(raw.get("stream", False))
-              cands = [(s, tm) for tm in targets for s in _slots(len(KEYS))]
+              cands = [(s, tm) for tm in targets for s in _slots(tm, 12)]
               if not stream:
                   read_sec = 45.0 if (not raw.get("tools") and int(raw.get("max_completion_tokens") or raw.get("max_tokens") or 2048) <= 1024) else 240.0
                   async with httpx.AsyncClient(timeout=httpx.Timeout(read_sec, connect=10.0)) as cl:
                       last = "no keys"
                       for s, tm in cands:
-                          r = None
-                          d = None
+                          r = None; d = None; err_400 = None
+                          t_req = time.time()
                           try:
                               r = await cl.post(URL, headers={"Authorization": f"Bearer {KEYS[s]}", "Content-Type": "application/json"}, json=_clean(raw, tm))
+                              print(f"[proxy] slot={s} model={tm} stream=False status={r.status_code} dt={time.time()-t_req:.2f}s", flush=True)
                               if r.status_code == 200:
                                   d = r.json()
+                              elif r.status_code == 400 and "api key" not in r.text.lower():
+                                  err_400 = _parse_err_json(r.text)
                               else:
-                                  if r.status_code in (401, 403): _dead.add(s)
-                                  elif r.status_code in (429, 500, 503): _cd[s] = time.time() + 30.0
+                                  _mark_err(s, tm, r.status_code, r.text)
                                   last = f"HTTP {r.status_code}"
                           except (httpx.HTTPError, ValueError) as e:
-                              _cd[s] = time.time() + 30.0; last = type(e).__name__
+                              _cd[(s, tm)] = time.time() + (600.0 if isinstance(e, httpx.TimeoutException) else 30.0)
+                              last = type(e).__name__
+                              print(f"[proxy] slot={s} model={tm} stream=False exc={last} dt={time.time()-t_req:.2f}s", flush=True)
+                          if err_400 is not None:
+                              return JSONResponse(content=err_400, status_code=400)
                           if d is not None:
                               d["model"] = req_model
                               return JSONResponse(content=d, status_code=200)
-                          await asyncio.sleep(0.4)
+                          await asyncio.sleep(0.25)
                       raise HTTPException(502, f"Upstreams failed: {last}")
-              cl = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=15.0))
-              chosen = None; last = "no keys"
+              cl = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0))
+              chosen = None; err_400 = None; last = "no keys"
               for s, tm in cands:
+                  t_req = time.time()
                   try:
-                      r = await cl.send(cl.build_request("POST", URL, headers={"Authorization": f"Bearer {KEYS[s]}", "Content-Type": "application/json"}, json=_clean(raw, tm)), stream=True)
-                      if r.status_code == 200: chosen = r; break
-                      await r.aread(); await r.aclose()
-                      if r.status_code in (401, 403): _dead.add(s)
-                      elif r.status_code in (429, 500, 503): _cd[s] = time.time() + 30.0
+                      r = await asyncio.wait_for(
+                          cl.send(cl.build_request("POST", URL, headers={"Authorization": f"Bearer {KEYS[s]}", "Content-Type": "application/json"}, json=_clean(raw, tm)), stream=True),
+                          timeout=28.0,
+                      )
+                      print(f"[proxy] slot={s} model={tm} stream=True status={r.status_code} dt={time.time()-t_req:.2f}s", flush=True)
+                      if r.status_code == 200:
+                          chosen = r; break
+                      err_txt = (await r.aread()).decode("utf-8", errors="replace")
+                      await r.aclose()
+                      if r.status_code == 400 and "api key" not in err_txt.lower():
+                          err_400 = _parse_err_json(err_txt); break
+                      _mark_err(s, tm, r.status_code, err_txt)
                       last = f"HTTP {r.status_code}"
-                  except (httpx.HTTPError, ValueError) as e:
-                      _cd[s] = time.time() + 30.0; last = type(e).__name__
-                  await asyncio.sleep(0.4)
+                  except (asyncio.TimeoutError, httpx.HTTPError, ValueError) as e:
+                      is_to = isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException))
+                      _cd[(s, tm)] = time.time() + (600.0 if is_to else 30.0)
+                      last = type(e).__name__
+                      print(f"[proxy] slot={s} model={tm} stream=True exc={last} dt={time.time()-t_req:.2f}s", flush=True)
+                  await asyncio.sleep(0.25)
+              if err_400 is not None:
+                  await cl.aclose(); return JSONResponse(content=err_400, status_code=400)
               if chosen is None:
                   await cl.aclose(); raise HTTPException(502, f"Stream upstreams failed: {last}")
               async def gen():
@@ -216,7 +272,7 @@ jobs:
             uv venv /tmp/proxy-venv
             uv pip install --python /tmp/proxy-venv/bin/python fastapi uvicorn httpx
             /tmp/proxy-venv/bin/python -m py_compile /tmp/ple_aistudio_proxy.py
-            env -u RUNNER_TRACKING_ID MODEL_PROXY_KEY="$PROXY_KEY" nohup /tmp/proxy-venv/bin/python /tmp/ple_aistudio_proxy.py > /tmp/model_proxy.log 2>&1 < /dev/null &
+            env -u RUNNER_TRACKING_ID PYTHONUNBUFFERED=1 MODEL_PROXY_KEY="$PROXY_KEY" nohup /tmp/proxy-venv/bin/python -u /tmp/ple_aistudio_proxy.py > /tmp/model_proxy.log 2>&1 < /dev/null &
           else
             echo "::error::Set GEMINI_API_KEYS (Mode 1) or GCP_SA_KEY_JSON + VERTEXAI_PROJECT (Mode 2) in GitHub Secrets"
             exit 1
@@ -235,19 +291,27 @@ jobs:
             PY_BIN="/tmp/proxy-venv/bin/python"
           fi
           PROXY_KEY_CHECK="$PROXY_KEY" "$PY_BIN" - << 'PYCHECK' || { tail -n 50 /tmp/model_proxy.log || true; exit 1; }
-          import json, os, urllib.request
+          import json, os, pathlib, urllib.request
+          model_id = "gemini-4-hydrogen"
+          for line in pathlib.Path("my-harness/submission.yaml").read_text(encoding="utf-8").splitlines():
+              if line.strip().startswith("model_api:"):
+                  val = line.split(":", 1)[1].strip().strip('"').strip("'")
+                  if "/" in val:
+                      model_id = val.split("/", 1)[1].strip()
+                  break
+          print(f"Running proxy self-check for model={model_id}")
           url = "http://127.0.0.1:4000/v1/chat/completions"
           hdr = {"Content-Type": "application/json", "Authorization": f"Bearer {os.environ['PROXY_KEY_CHECK']}"}
-          req = urllib.request.Request(url, json.dumps({"model": "gemini-4-hydrogen", "messages": [{"role": "user", "content": "Reply OK"}], "max_completion_tokens": 64, "stream": False}).encode(), hdr)
+          req = urllib.request.Request(url, json.dumps({"model": model_id, "messages": [{"role": "user", "content": "Reply OK"}], "max_completion_tokens": 64, "stream": False}).encode(), hdr)
           with urllib.request.urlopen(req, timeout=120) as r:
               body = json.loads(r.read())
               assert r.status == 200 and body["choices"][0]["message"], body
-          print("Mode 1/2 non-stream self-check PASS")
-          req_s = urllib.request.Request(url, json.dumps({"model": "gemini-4-hydrogen", "messages": [{"role": "user", "content": "Reply OK"}], "max_completion_tokens": 64, "stream": True}).encode(), hdr)
+          print(f"Mode 1/2 non-stream self-check PASS ({model_id})")
+          req_s = urllib.request.Request(url, json.dumps({"model": model_id, "messages": [{"role": "user", "content": "Reply OK"}], "max_completion_tokens": 64, "stream": True}).encode(), hdr)
           with urllib.request.urlopen(req_s, timeout=120) as r:
               raw_sse = r.read().decode("utf-8", errors="replace")
               assert r.status == 200 and "data: " in raw_sse, raw_sse[:200]
-          print("Mode 1/2 stream self-check PASS")
+          print(f"Mode 1/2 stream self-check PASS ({model_id})")
           PYCHECK
 
       - name: Run official `kit check`
@@ -274,13 +338,21 @@ jobs:
       - name: Stage scrubbed diagnostics for artifact upload
         if: always()
         run: |
-          mkdir -p ple-kit/runs/cloud-eval/diagnostics
+          mkdir -p ple-kit/runs/cloud-eval/diagnostics/agents
           if [ -f /tmp/model_proxy.log ]; then
             cp /tmp/model_proxy.log ple-kit/runs/cloud-eval/diagnostics/model_proxy.log || true
           fi
           if [ -d "$HOME/.cache/plebench" ]; then
             cp -r "$HOME/.cache/plebench" ple-kit/runs/cloud-eval/diagnostics/plebench-cache || true
           fi
+          for agent_dir in ple-kit/runs/cloud-eval/attempt*/jobs/dev/*/agent; do
+            if [ -d "$agent_dir" ]; then
+              task_tag="$(basename "$(dirname "$agent_dir")")"
+              mkdir -p "ple-kit/runs/cloud-eval/diagnostics/agents/$task_tag"
+              cp "$agent_dir"/serve.log "ple-kit/runs/cloud-eval/diagnostics/agents/$task_tag/" 2>/dev/null || true
+              cp "$agent_dir"/*.txt "ple-kit/runs/cloud-eval/diagnostics/agents/$task_tag/" 2>/dev/null || true
+            fi
+          done
 
       - name: Upload evaluation logs, scores, and exported artifacts/
         if: always()
