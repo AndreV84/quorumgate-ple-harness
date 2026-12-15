@@ -5,8 +5,9 @@ name: PLE Cloud Dev-Set Evaluation (Power-Off Runner)
 #
 # Required Repository Secrets (Settings -> Secrets and variables -> Actions):
 #   - HF_TOKEN            : Hugging Face read token (`andrev`, approved for google/physical-engineerings-last-exam)
-#   - GCP_SA_KEY_JSON     : Google Cloud Service Account JSON with Vertex AI User role (for official google-cloud/<id> runs)
-#   - VERTEXAI_PROJECT    : Your Google Cloud project ID
+#   - GEMINI_API_KEYS     : Comma/newline-separated AI Studio keys for $0 exact-model Mode 1 (default when GCP_SA_KEY_JSON is unset)
+#   - GCP_SA_KEY_JSON     : Optional Google Cloud Service Account JSON with Vertex AI User role (Mode 2)
+#   - VERTEXAI_PROJECT    : Optional Google Cloud project ID (Mode 2)
 
 on:
   workflow_dispatch:
@@ -48,24 +49,154 @@ jobs:
       - name: Install Harbor CLI with websockets
         run: uv tool install harbor==0.20.0 --with websockets
 
-      - name: Authenticate Google Cloud Vertex AI & start official model_proxy
+      - name: Start model_proxy (Mode 1: $0 AI Studio GEMINI_API_KEYS | Mode 2: Vertex AI)
         env:
+          GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
           GCP_SA_KEY_JSON: ${{ secrets.GCP_SA_KEY_JSON }}
           VERTEXAI_PROJECT: ${{ secrets.VERTEXAI_PROJECT }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          if [ -z "$GCP_SA_KEY_JSON" ] || [ -z "$VERTEXAI_PROJECT" ]; then
-            echo "::error::Set GCP_SA_KEY_JSON and VERTEXAI_PROJECT secrets in GitHub Settings -> Secrets -> Actions"
-            exit 1
-          fi
-          printf '%s' "$GCP_SA_KEY_JSON" > /tmp/gcp_sa.json
-          export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp_sa.json
           PROXY_KEY=$(openssl rand -hex 24)
           echo "::add-mask::$PROXY_KEY"
           echo "MODEL_PROXY_URL=http://localhost:4000" > ple-kit/local.env
           echo "MODEL_PROXY_KEY=$PROXY_KEY" >> ple-kit/local.env
-          echo "HF_TOKEN=${{ secrets.HF_TOKEN }}" >> ple-kit/local.env
-          MODEL_PROXY_KEY="$PROXY_KEY" VERTEXAI_PROJECT="$VERTEXAI_PROJECT" \
-            nohup bash ple-kit/kit/model_proxy/start.sh > /tmp/model_proxy.log 2>&1 &
+          echo "HF_TOKEN=$HF_TOKEN" >> ple-kit/local.env
+
+          if [ -n "$GCP_SA_KEY_JSON" ] && [ -n "$VERTEXAI_PROJECT" ]; then
+            echo "Using Mode 2: Vertex AI official model_proxy"
+            printf '%s' "$GCP_SA_KEY_JSON" > /tmp/gcp_sa.json
+            export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp_sa.json
+            MODEL_PROXY_KEY="$PROXY_KEY" VERTEXAI_PROJECT="$VERTEXAI_PROJECT" \
+              nohup bash ple-kit/kit/model_proxy/start.sh > /tmp/model_proxy.log 2>&1 &
+          elif [ -n "$GEMINI_API_KEYS" ]; then
+            echo "Using Mode 1: $0 AI Studio rotating proxy"
+            cat << 'PYEOF' > /tmp/ple_aistudio_proxy.py
+          import asyncio, hmac, json, os, re, time
+          import httpx, uvicorn
+          from fastapi import FastAPI, HTTPException, Request
+          from fastapi.responses import JSONResponse, StreamingResponse
+
+          PROXY_KEY = os.environ["MODEL_PROXY_KEY"]
+          KEYS = [k.strip() for k in re.split(r"[\s,]+", os.environ["GEMINI_API_KEYS"]) if k.strip()]
+          URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+          MODELS = [
+              "gemini-4-argon", "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen",
+              "gemini-3.8-flash", "gemini-3.1-pro-preview", "claude-opus-5-5",
+              "gpt-oss-120b", "glm-5.2", "gemma-4-26b", "llama-4-maverick",
+          ]
+          _idx = 0
+          _cd = {}
+          _dead = set()
+          app = FastAPI()
+
+          def _auth(req: Request):
+              a = req.headers.get("Authorization", "")
+              if not a.startswith("Bearer ") or not hmac.compare_digest(a[7:].strip(), PROXY_KEY):
+                  raise HTTPException(status_code=401, detail="Unauthorized")
+
+          def _slots(limit=8):
+              global _idx
+              now = time.time()
+              h, c = [], []
+              for off in range(len(KEYS)):
+                  s = (_idx + off) % len(KEYS)
+                  if s in _dead: continue
+                  (h if _cd.get(s, 0.0) <= now else c).append(s)
+              if KEYS: _idx = (_idx + 1) % len(KEYS)
+              return (h + c)[:limit]
+
+          def _clean(raw: dict, model: str) -> dict:
+              b = dict(raw)
+              b["model"] = model
+              if b.get("reasoning_effort") == "max": b["reasoning_effort"] = "high"
+              if "max_completion_tokens" in b: b["max_completion_tokens"] = min(int(b["max_completion_tokens"]), 16384)
+              msgs = []
+              for m in b.get("messages", []):
+                  mc = dict(m)
+                  mc.pop("cache_control", None)
+                  if isinstance(mc.get("content"), list):
+                      mc["content"] = [{pk: pv for pk, pv in p.items() if pk != "cache_control"} if isinstance(p, dict) else p for p in mc["content"]]
+                  msgs.append(mc)
+              b["messages"] = msgs
+              return b
+
+          @app.get("/health")
+          def health():
+              return {"ok": True, "keys": len(KEYS), "dead": len(_dead)}
+
+          @app.get("/v1/models")
+          def models(request: Request):
+              _auth(request)
+              now = int(time.time())
+              ids = MODELS + [f"{m}-judge" for m in MODELS]
+              return {"object": "list", "data": [{"id": i, "object": "model", "created": now, "owned_by": "ple-aistudio"} for i in ids]}
+
+          @app.post("/v1/chat/completions")
+          async def chat(request: Request):
+              _auth(request)
+              raw = await request.json()
+              req_model = str(raw.get("model", "gemini-3.8-flash"))
+              low = req_model.strip().lower()
+              is_judge = low.endswith("-judge")
+              base = low[:-6] if is_judge else low
+              targets = [base] if not is_judge else ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+              stream = bool(raw.get("stream", False))
+              cands = [(s, tm) for tm in targets for s in _slots(len(KEYS))]
+              if not stream:
+                  async with httpx.AsyncClient(timeout=300.0) as cl:
+                      last = "no keys"
+                      for s, tm in cands:
+                          try:
+                              r = await cl.post(URL, headers={"Authorization": f"Bearer {KEYS[s]}", "Content-Type": "application/json"}, json=_clean(raw, tm))
+                              if r.status_code == 200:
+                                  d = r.json(); d["model"] = req_model; return JSONResponse(200, d)
+                              if r.status_code in (401, 403): _dead.add(s)
+                              elif r.status_code in (429, 500, 503): _cd[s] = time.time() + 60.0
+                              last = f"HTTP {r.status_code}"
+                          except Exception as e:
+                              _cd[s] = time.time() + 60.0; last = type(e).__name__
+                          await asyncio.sleep(0.25)
+                      raise HTTPException(502, f"Upstreams failed: {last}")
+              cl = httpx.AsyncClient(timeout=300.0)
+              chosen = None; last = "no keys"
+              for s, tm in cands:
+                  try:
+                      r = await cl.send(cl.build_request("POST", URL, headers={"Authorization": f"Bearer {KEYS[s]}", "Content-Type": "application/json"}, json=_clean(raw, tm)), stream=True)
+                      if r.status_code == 200: chosen = r; break
+                      await r.aread(); await r.aclose()
+                      if r.status_code in (401, 403): _dead.add(s)
+                      elif r.status_code in (429, 500, 503): _cd[s] = time.time() + 60.0
+                      last = f"HTTP {r.status_code}"
+                  except Exception as e:
+                      _cd[s] = time.time() + 60.0; last = type(e).__name__
+                  await asyncio.sleep(0.25)
+              if chosen is None:
+                  await cl.aclose(); raise HTTPException(502, f"Stream upstreams failed: {last}")
+              async def gen():
+                  try:
+                      async for line in chosen.aiter_lines():
+                          if not line: yield b"\n"; continue
+                          if line.startswith("data: ") and line != "data: [DONE]":
+                              try:
+                                  obj = json.loads(line[6:]); obj["model"] = req_model
+                                  yield f"data: {json.dumps(obj)}\n\n".encode(); continue
+                              except Exception: pass
+                          yield f"{line}\n".encode()
+                  finally:
+                      await chosen.aclose(); await cl.aclose()
+              return StreamingResponse(gen(), media_type="text/event-stream")
+
+          if __name__ == "__main__":
+              uvicorn.run(app, host="0.0.0.0", port=4000, log_level="warning")
+          PYEOF
+            sed -i 's/^          //' /tmp/ple_aistudio_proxy.py
+            uv pip install --system fastapi uvicorn httpx >/dev/null 2>&1 || true
+            MODEL_PROXY_KEY="$PROXY_KEY" nohup python3 /tmp/ple_aistudio_proxy.py > /tmp/model_proxy.log 2>&1 &
+          else
+            echo "::error::Set GEMINI_API_KEYS (Mode 1) or GCP_SA_KEY_JSON + VERTEXAI_PROJECT (Mode 2) in GitHub Secrets"
+            exit 1
+          fi
+
           for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:4000/health >/dev/null 2>&1 || curl -s http://127.0.0.1:4000/v1/models >/dev/null 2>&1; then
               echo "model_proxy ready"
@@ -78,18 +209,18 @@ jobs:
         if: ${{ inputs.run_kit_check }}
         run: |
           cd ple-kit
-          GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp_sa.json \
-            uv run python -m kit check ../my-harness --env-file local.env
+          if [ -f /tmp/gcp_sa.json ]; then export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp_sa.json; fi
+          uv run python -m kit check ../my-harness --env-file local.env
 
       - name: Run PLE dev-set evaluation & export artifacts/
         run: |
           cd ple-kit
+          if [ -f /tmp/gcp_sa.json ]; then export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp_sa.json; fi
           TASK_ARG=""
           if [ "${{ inputs.tasks }}" != "all" ] && [ -n "${{ inputs.tasks }}" ]; then
             TASK_ARG="--tasks ${{ inputs.tasks }}"
           fi
-          GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp_sa.json \
-            uv run python eval/run.py ../my-harness --env-file local.env --out runs/cloud-eval $TASK_ARG
+          uv run python eval/run.py ../my-harness --env-file local.env --out runs/cloud-eval $TASK_ARG
 
       - name: Upload evaluation logs, scores, and exported artifacts/
         if: always()
