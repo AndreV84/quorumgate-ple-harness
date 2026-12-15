@@ -53,7 +53,7 @@ jobs:
       - name: Install Harbor CLI with websockets
         run: uv tool install harbor==0.20.0 --with websockets
 
-      - name: Start model_proxy (Mode 1: $0 AI Studio GEMINI_API_KEYS | Mode 2: Vertex AI)
+      - name: "Start model_proxy (Mode 1 AI Studio or Mode 2 Vertex AI)"
         env:
           GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
           DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
@@ -200,9 +200,10 @@ jobs:
           if __name__ == "__main__":
               uvicorn.run(app, host="0.0.0.0", port=4000, log_level="warning")
           PYEOF
-            sed -i 's/^          //' /tmp/ple_aistudio_proxy.py
-            uv pip install --system fastapi uvicorn httpx >/dev/null 2>&1 || true
-            MODEL_PROXY_KEY="$PROXY_KEY" nohup python3 /tmp/ple_aistudio_proxy.py > /tmp/model_proxy.log 2>&1 &
+            uv venv /tmp/proxy-venv
+            uv pip install --python /tmp/proxy-venv/bin/python fastapi uvicorn httpx
+            /tmp/proxy-venv/bin/python -m py_compile /tmp/ple_aistudio_proxy.py
+            MODEL_PROXY_KEY="$PROXY_KEY" nohup /tmp/proxy-venv/bin/python /tmp/ple_aistudio_proxy.py > /tmp/model_proxy.log 2>&1 &
           else
             echo "::error::Set GEMINI_API_KEYS (Mode 1) or GCP_SA_KEY_JSON + VERTEXAI_PROJECT (Mode 2) in GitHub Secrets"
             exit 1
