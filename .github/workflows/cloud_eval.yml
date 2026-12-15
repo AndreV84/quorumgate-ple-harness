@@ -6,6 +6,7 @@ name: PLE Cloud Dev-Set Evaluation (Power-Off Runner)
 # Required Repository Secrets (Settings -> Secrets and variables -> Actions):
 #   - HF_TOKEN            : Hugging Face read token (`andrev`, approved for google/physical-engineerings-last-exam)
 #   - GEMINI_API_KEYS     : Comma/newline-separated AI Studio keys for $0 exact-model Mode 1 (default when GCP_SA_KEY_JSON is unset)
+#   - DASHSCOPE_API_KEY   : Optional Alibaba Bailian International API key for $0 qwen3.8-max dev judge
 #   - GCP_SA_KEY_JSON     : Optional Google Cloud Service Account JSON with Vertex AI User role (Mode 2)
 #   - VERTEXAI_PROJECT    : Optional Google Cloud project ID (Mode 2)
 
@@ -13,13 +14,16 @@ on:
   workflow_dispatch:
     inputs:
       tasks:
-        description: "Comma-separated dev task IDs (leave 'fast-checks' for 4 fast structural/electrical check tasks, or 'all' for all 29)"
+        description: "Comma-separated dev task IDs (leave default for 4 fast checks tasks, or 'all' for all 29)"
         required: false
         default: "wind-diaphragm-shear,seismic-diaphragm-shear,roof-deck-design,cooling-water-flush-plan"
       run_kit_check:
         description: "Run `python -m kit check` before evaluation"
         type: boolean
         default: true
+  push:
+    tags:
+      - "ple-eval-*"
 
 jobs:
   ple-cloud-eval:
@@ -52,6 +56,7 @@ jobs:
       - name: Start model_proxy (Mode 1: $0 AI Studio GEMINI_API_KEYS | Mode 2: Vertex AI)
         env:
           GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
+          DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
           GCP_SA_KEY_JSON: ${{ secrets.GCP_SA_KEY_JSON }}
           VERTEXAI_PROJECT: ${{ secrets.VERTEXAI_PROJECT }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -61,6 +66,12 @@ jobs:
           echo "MODEL_PROXY_URL=http://localhost:4000" > ple-kit/local.env
           echo "MODEL_PROXY_KEY=$PROXY_KEY" >> ple-kit/local.env
           echo "HF_TOKEN=$HF_TOKEN" >> ple-kit/local.env
+          if [ -n "$DASHSCOPE_API_KEY" ]; then
+            echo "::add-mask::$DASHSCOPE_API_KEY"
+            echo "JUDGE_BASE_URL=https://dashscope-intl.aliyuncs.com/compatible-mode/v1" >> ple-kit/local.env
+            echo "JUDGE_API_KEY=$DASHSCOPE_API_KEY" >> ple-kit/local.env
+            echo "JUDGE_MODEL=qwen3.8-max" >> ple-kit/local.env
+          fi
 
           if [ -n "$GCP_SA_KEY_JSON" ] && [ -n "$VERTEXAI_PROJECT" ]; then
             echo "Using Mode 2: Vertex AI official model_proxy"
@@ -108,7 +119,7 @@ jobs:
           def _clean(raw: dict, model: str) -> dict:
               b = dict(raw)
               b["model"] = model
-              if b.get("reasoning_effort") == "max": b["reasoning_effort"] = "high"
+              if b.get("reasoning_effort") in ("max", "xhigh"): b["reasoning_effort"] = "high"
               if "max_completion_tokens" in b: b["max_completion_tokens"] = min(int(b["max_completion_tokens"]), 16384)
               msgs = []
               for m in b.get("messages", []):
@@ -135,7 +146,7 @@ jobs:
           async def chat(request: Request):
               _auth(request)
               raw = await request.json()
-              req_model = str(raw.get("model", "gemini-3.8-flash"))
+              req_model = str(raw.get("model", "gemini-4-hydrogen"))
               low = req_model.strip().lower()
               is_judge = low.endswith("-judge")
               base = low[:-6] if is_judge else low
@@ -143,7 +154,7 @@ jobs:
               stream = bool(raw.get("stream", False))
               cands = [(s, tm) for tm in targets for s in _slots(len(KEYS))]
               if not stream:
-                  async with httpx.AsyncClient(timeout=300.0) as cl:
+                  async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0)) as cl:
                       last = "no keys"
                       for s, tm in cands:
                           try:
@@ -157,7 +168,7 @@ jobs:
                               _cd[s] = time.time() + 60.0; last = type(e).__name__
                           await asyncio.sleep(0.25)
                       raise HTTPException(502, f"Upstreams failed: {last}")
-              cl = httpx.AsyncClient(timeout=300.0)
+              cl = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=15.0))
               chosen = None; last = "no keys"
               for s, tm in cands:
                   try:
@@ -206,7 +217,7 @@ jobs:
           done
 
       - name: Run official `kit check`
-        if: ${{ inputs.run_kit_check }}
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_kit_check }}
         run: |
           cd ple-kit
           if [ -f /tmp/gcp_sa.json ]; then export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp_sa.json; fi
@@ -216,9 +227,13 @@ jobs:
         run: |
           cd ple-kit
           if [ -f /tmp/gcp_sa.json ]; then export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp_sa.json; fi
+          RAW_TASKS="${{ inputs.tasks }}"
+          if [ -z "$RAW_TASKS" ]; then
+            RAW_TASKS="wind-diaphragm-shear,seismic-diaphragm-shear,roof-deck-design,cooling-water-flush-plan"
+          fi
           TASK_ARG=""
-          if [ "${{ inputs.tasks }}" != "all" ] && [ -n "${{ inputs.tasks }}" ]; then
-            TASK_ARG="--tasks ${{ inputs.tasks }}"
+          if [ "$RAW_TASKS" != "all" ]; then
+            TASK_ARG="--tasks $RAW_TASKS"
           fi
           uv run python eval/run.py ../my-harness --env-file local.env --out runs/cloud-eval $TASK_ARG
 
