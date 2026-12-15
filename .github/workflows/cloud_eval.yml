@@ -48,7 +48,7 @@ jobs:
       - name: Install uv and Harbor 0.20.0
         uses: astral-sh/setup-uv@v4
         with:
-          enable-cache: true
+          enable-cache: false
 
       - name: Install Harbor CLI with websockets
         run: uv tool install harbor==0.20.0 --with websockets
