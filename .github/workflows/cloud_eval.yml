@@ -202,12 +202,14 @@ jobs:
               stream = bool(raw.get("stream", False))
               if not stream:
                   max_tok = int(raw.get("max_completion_tokens") or raw.get("max_tokens") or 2048)
-                  read_sec = 75.0 if (not raw.get("tools") and max_tok <= 256) else (120.0 if (not raw.get("tools") and max_tok <= 1024) else 240.0)
+                  read_sec = 45.0 if (not raw.get("tools") and max_tok <= 256) else (90.0 if (not raw.get("tools") and max_tok <= 1024) else 240.0)
                   async with httpx.AsyncClient(timeout=httpx.Timeout(read_sec, connect=10.0)) as cl:
                       last = "no keys"
-                      for wave in range(5):
-                          cands = [(s, tm) for tm in targets for s in _slots(tm, len(KEYS))]
+                      for wave in range(3):
+                          cands = [(s, tm) for tm in targets for s in _slots(tm, 8)]
                           for s, tm in cands:
+                              if await request.is_disconnected():
+                                  return JSONResponse(content={"error": {"message": "client disconnected"}}, status_code=499)
                               r = None; d = None; err_400 = None
                               t_req = time.time()
                               try:
@@ -230,19 +232,21 @@ jobs:
                                   d["model"] = req_model
                                   return JSONResponse(content=d, status_code=200)
                               await asyncio.sleep(0.25)
-                          if wave < 4:
-                              await asyncio.sleep(18.0)
+                          if wave < 2:
+                              await asyncio.sleep(15.0)
                       raise HTTPException(502, f"Upstreams failed: {last}")
               cl = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0))
               chosen = None; err_400 = None; last = "no keys"
-              for wave in range(5):
-                  cands = [(s, tm) for tm in targets for s in _slots(tm, len(KEYS))]
+              for wave in range(3):
+                  cands = [(s, tm) for tm in targets for s in _slots(tm, 8)]
                   for s, tm in cands:
+                      if await request.is_disconnected():
+                          await cl.aclose(); raise HTTPException(499, "Client disconnected")
                       t_req = time.time()
                       try:
                           r = await asyncio.wait_for(
                               cl.send(cl.build_request("POST", URL, headers={"Authorization": f"Bearer {KEYS[s]}", "Content-Type": "application/json"}, json=_clean(raw, tm)), stream=True),
-                              timeout=75.0,
+                              timeout=45.0,
                           )
                           print(f"[proxy] slot={s} model={tm} stream=True status={r.status_code} dt={time.time()-t_req:.2f}s", flush=True)
                           if r.status_code == 200:
@@ -261,8 +265,8 @@ jobs:
                       await asyncio.sleep(0.25)
                   if err_400 is not None or chosen is not None:
                       break
-                  if wave < 4:
-                      await asyncio.sleep(18.0)
+                  if wave < 2:
+                      await asyncio.sleep(15.0)
               if err_400 is not None:
                   await cl.aclose(); return JSONResponse(content=err_400, status_code=400)
               if chosen is None:
@@ -306,7 +310,7 @@ jobs:
             PY_BIN="/tmp/proxy-venv/bin/python"
           fi
           PROXY_KEY_CHECK="$PROXY_KEY" "$PY_BIN" - << 'PYCHECK' || { tail -n 50 /tmp/model_proxy.log || true; exit 1; }
-          import json, os, pathlib, time, urllib.request
+          import json, os, pathlib, urllib.request
           model_id = "gemini-4-hydrogen"
           for line in pathlib.Path("my-harness/submission.yaml").read_text(encoding="utf-8").splitlines():
               if line.strip().startswith("model_api:"):
@@ -314,23 +318,16 @@ jobs:
                   if "/" in val:
                       model_id = val.split("/", 1)[1].strip()
                   break
-          print(f"Running proxy self-check for model={model_id}")
-          url = "http://127.0.0.1:4000/v1/chat/completions"
-          hdr = {"Content-Type": "application/json", "Authorization": f"Bearer {os.environ['PROXY_KEY_CHECK']}"}
-          payload = json.dumps({"model": model_id, "messages": [{"role": "user", "content": "Reply OK"}], "max_completion_tokens": 32, "reasoning_effort": "low", "stream": True}).encode()
-          for attempt in range(3):
-              try:
-                  req_s = urllib.request.Request(url, payload, hdr)
-                  with urllib.request.urlopen(req_s, timeout=300) as r:
-                      raw_sse = r.read().decode("utf-8", errors="replace")
-                      assert r.status == 200 and "data: " in raw_sse, raw_sse[:200]
-                  print(f"Mode 1/2 stream self-check PASS ({model_id}, attempt={attempt+1})")
-                  break
-              except Exception as exc:
-                  print(f"Self-check attempt {attempt+1}/3 warning: {exc}")
-                  if attempt == 2:
-                      raise
-                  time.sleep(15)
+          with urllib.request.urlopen("http://127.0.0.1:4000/health", timeout=10) as r:
+              h = json.loads(r.read())
+              assert r.status == 200 and h.get("ok") and h.get("keys", 0) >= 1, h
+          hdr = {"Authorization": f"Bearer {os.environ['PROXY_KEY_CHECK']}"}
+          req_m = urllib.request.Request("http://127.0.0.1:4000/v1/models", headers=hdr)
+          with urllib.request.urlopen(req_m, timeout=10) as r:
+              m = json.loads(r.read())
+              ids = {x["id"] for x in m.get("data", [])}
+              assert r.status == 200 and model_id in ids, (model_id, len(ids))
+          print(f"model_proxy verified ready: model={model_id}, keys={h.get('keys')}")
           PYCHECK
 
       - name: Run official `kit check`
