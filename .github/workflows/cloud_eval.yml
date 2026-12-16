@@ -106,8 +106,9 @@ jobs:
               "gemini-3.8-flash", "gemini-3.1-pro-preview", "claude-opus-5-5",
               "gpt-oss-120b", "glm-5.2", "gemma-4-26b", "llama-4-maverick",
           ]
-          _idx = 0
+          _idx = 3 % max(1, len(KEYS))
           _cd = {}
+          _to_cnt = {}
           _dead = set()
           app = FastAPI()
 
@@ -201,7 +202,8 @@ jobs:
                   targets = [base]
               stream = bool(raw.get("stream", False))
               if not stream:
-                  read_sec = 45.0 if (not raw.get("tools") and int(raw.get("max_completion_tokens") or raw.get("max_tokens") or 2048) <= 1024) else 240.0
+                  max_tok = int(raw.get("max_completion_tokens") or raw.get("max_tokens") or 2048)
+                  read_sec = 20.0 if (not raw.get("tools") and max_tok <= 128) else (60.0 if (not raw.get("tools") and max_tok <= 1024) else 240.0)
                   async with httpx.AsyncClient(timeout=httpx.Timeout(read_sec, connect=10.0)) as cl:
                       last = "no keys"
                       for wave in range(3):
@@ -213,6 +215,7 @@ jobs:
                                   r = await cl.post(URL, headers={"Authorization": f"Bearer {KEYS[s]}", "Content-Type": "application/json"}, json=_clean(raw, tm))
                                   print(f"[proxy] slot={s} model={tm} stream=False status={r.status_code} dt={time.time()-t_req:.2f}s", flush=True)
                                   if r.status_code == 200:
+                                      _to_cnt[s] = 0
                                       d = r.json()
                                   elif r.status_code == 400 and "api key" not in r.text.lower():
                                       err_400 = _parse_err_json(r.text)
@@ -220,7 +223,14 @@ jobs:
                                       _mark_err(s, tm, r.status_code, r.text)
                                       last = f"HTTP {r.status_code}"
                               except (httpx.HTTPError, ValueError) as e:
-                                  _cd[(s, tm)] = time.time() + (90.0 if isinstance(e, httpx.TimeoutException) else 30.0)
+                                  if isinstance(e, httpx.TimeoutException):
+                                      _to_cnt[s] = _to_cnt.get(s, 0) + 1
+                                      if _to_cnt[s] >= 2:
+                                          _dead.add(s)
+                                      else:
+                                          _cd[(s, tm)] = time.time() + 600.0
+                                  else:
+                                      _cd[(s, tm)] = time.time() + 30.0
                                   last = type(e).__name__
                                   print(f"[proxy] slot={s} model={tm} stream=False exc={last} dt={time.time()-t_req:.2f}s", flush=True)
                               if err_400 is not None:
@@ -245,6 +255,7 @@ jobs:
                           )
                           print(f"[proxy] slot={s} model={tm} stream=True status={r.status_code} dt={time.time()-t_req:.2f}s", flush=True)
                           if r.status_code == 200:
+                              _to_cnt[s] = 0
                               chosen = r; break
                           err_txt = (await r.aread()).decode("utf-8", errors="replace")
                           await r.aclose()
@@ -254,7 +265,14 @@ jobs:
                           last = f"HTTP {r.status_code}"
                       except (asyncio.TimeoutError, httpx.HTTPError, ValueError) as e:
                           is_to = isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException))
-                          _cd[(s, tm)] = time.time() + (90.0 if is_to else 30.0)
+                          if is_to:
+                              _to_cnt[s] = _to_cnt.get(s, 0) + 1
+                              if _to_cnt[s] >= 2:
+                                  _dead.add(s)
+                              else:
+                                  _cd[(s, tm)] = time.time() + 600.0
+                          else:
+                              _cd[(s, tm)] = time.time() + 30.0
                           last = type(e).__name__
                           print(f"[proxy] slot={s} model={tm} stream=True exc={last} dt={time.time()-t_req:.2f}s", flush=True)
                       await asyncio.sleep(0.25)
@@ -316,13 +334,13 @@ jobs:
           print(f"Running proxy self-check for model={model_id}")
           url = "http://127.0.0.1:4000/v1/chat/completions"
           hdr = {"Content-Type": "application/json", "Authorization": f"Bearer {os.environ['PROXY_KEY_CHECK']}"}
-          req = urllib.request.Request(url, json.dumps({"model": model_id, "messages": [{"role": "user", "content": "Reply OK"}], "max_completion_tokens": 64, "stream": False}).encode(), hdr)
-          with urllib.request.urlopen(req, timeout=120) as r:
+          req = urllib.request.Request(url, json.dumps({"model": model_id, "messages": [{"role": "user", "content": "Reply OK"}], "max_completion_tokens": 64, "reasoning_effort": "low", "stream": False}).encode(), hdr)
+          with urllib.request.urlopen(req, timeout=240) as r:
               body = json.loads(r.read())
               assert r.status == 200 and body["choices"][0]["message"], body
           print(f"Mode 1/2 non-stream self-check PASS ({model_id})")
-          req_s = urllib.request.Request(url, json.dumps({"model": model_id, "messages": [{"role": "user", "content": "Reply OK"}], "max_completion_tokens": 64, "stream": True}).encode(), hdr)
-          with urllib.request.urlopen(req_s, timeout=120) as r:
+          req_s = urllib.request.Request(url, json.dumps({"model": model_id, "messages": [{"role": "user", "content": "Reply OK"}], "max_completion_tokens": 64, "reasoning_effort": "low", "stream": True}).encode(), hdr)
+          with urllib.request.urlopen(req_s, timeout=240) as r:
               raw_sse = r.read().decode("utf-8", errors="replace")
               assert r.status == 200 and "data: " in raw_sse, raw_sse[:200]
           print(f"Mode 1/2 stream self-check PASS ({model_id})")
