@@ -31,11 +31,16 @@ jobs:
     timeout-minutes: 350
 
     steps:
-      - name: Free ~55 GB additional runner disk space for PLE Docker images
+      - name: Free ~65 GB additional runner disk space for PLE Docker images
         uses: jlumbroso/free-disk-space@v1.3.1
         with:
-          tool-cache: false
-          docker-images: false
+          tool-cache: true
+          docker-images: true
+          large-packages: true
+          android: true
+          dotnet: true
+          haskell: true
+          swap-storage: true
 
       - name: Checkout harness repository
         uses: actions/checkout@v4
@@ -128,10 +133,10 @@ jobs:
               low = body_txt.lower()
               if code in (401, 403) or (code == 400 and "api key" in low):
                   _dead.add(s)
-              elif code == 429 and ("per day" in low or "free_tier_requests" in low):
+              elif code == 429 and ("per day" in low or "perday" in low or "per_day" in low):
                   _cd[(s, tm)] = time.time() + 36000.0
               elif code == 429:
-                  _cd[(s, tm)] = time.time() + 65.0
+                  _cd[(s, tm)] = time.time() + 62.0
               elif code in (500, 502, 503, 504):
                   _cd[(s, tm)] = time.time() + 20.0
 
@@ -195,59 +200,68 @@ jobs:
               else:
                   targets = [base]
               stream = bool(raw.get("stream", False))
-              cands = [(s, tm) for tm in targets for s in _slots(tm, len(KEYS))]
               if not stream:
                   read_sec = 45.0 if (not raw.get("tools") and int(raw.get("max_completion_tokens") or raw.get("max_tokens") or 2048) <= 1024) else 240.0
                   async with httpx.AsyncClient(timeout=httpx.Timeout(read_sec, connect=10.0)) as cl:
                       last = "no keys"
-                      for s, tm in cands:
-                          r = None; d = None; err_400 = None
-                          t_req = time.time()
-                          try:
-                              r = await cl.post(URL, headers={"Authorization": f"Bearer {KEYS[s]}", "Content-Type": "application/json"}, json=_clean(raw, tm))
-                              print(f"[proxy] slot={s} model={tm} stream=False status={r.status_code} dt={time.time()-t_req:.2f}s", flush=True)
-                              if r.status_code == 200:
-                                  d = r.json()
-                              elif r.status_code == 400 and "api key" not in r.text.lower():
-                                  err_400 = _parse_err_json(r.text)
-                              else:
-                                  _mark_err(s, tm, r.status_code, r.text)
-                                  last = f"HTTP {r.status_code}"
-                          except (httpx.HTTPError, ValueError) as e:
-                              _cd[(s, tm)] = time.time() + (600.0 if isinstance(e, httpx.TimeoutException) else 30.0)
-                              last = type(e).__name__
-                              print(f"[proxy] slot={s} model={tm} stream=False exc={last} dt={time.time()-t_req:.2f}s", flush=True)
-                          if err_400 is not None:
-                              return JSONResponse(content=err_400, status_code=400)
-                          if d is not None:
-                              d["model"] = req_model
-                              return JSONResponse(content=d, status_code=200)
-                          await asyncio.sleep(0.25)
+                      for wave in range(3):
+                          cands = [(s, tm) for tm in targets for s in _slots(tm, len(KEYS))]
+                          for s, tm in cands:
+                              r = None; d = None; err_400 = None
+                              t_req = time.time()
+                              try:
+                                  r = await cl.post(URL, headers={"Authorization": f"Bearer {KEYS[s]}", "Content-Type": "application/json"}, json=_clean(raw, tm))
+                                  print(f"[proxy] slot={s} model={tm} stream=False status={r.status_code} dt={time.time()-t_req:.2f}s", flush=True)
+                                  if r.status_code == 200:
+                                      d = r.json()
+                                  elif r.status_code == 400 and "api key" not in r.text.lower():
+                                      err_400 = _parse_err_json(r.text)
+                                  else:
+                                      _mark_err(s, tm, r.status_code, r.text)
+                                      last = f"HTTP {r.status_code}"
+                              except (httpx.HTTPError, ValueError) as e:
+                                  _cd[(s, tm)] = time.time() + (90.0 if isinstance(e, httpx.TimeoutException) else 30.0)
+                                  last = type(e).__name__
+                                  print(f"[proxy] slot={s} model={tm} stream=False exc={last} dt={time.time()-t_req:.2f}s", flush=True)
+                              if err_400 is not None:
+                                  return JSONResponse(content=err_400, status_code=400)
+                              if d is not None:
+                                  d["model"] = req_model
+                                  return JSONResponse(content=d, status_code=200)
+                              await asyncio.sleep(0.25)
+                          if wave < 2:
+                              await asyncio.sleep(22.0)
                       raise HTTPException(502, f"Upstreams failed: {last}")
               cl = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0))
               chosen = None; err_400 = None; last = "no keys"
-              for s, tm in cands:
-                  t_req = time.time()
-                  try:
-                      r = await asyncio.wait_for(
-                          cl.send(cl.build_request("POST", URL, headers={"Authorization": f"Bearer {KEYS[s]}", "Content-Type": "application/json"}, json=_clean(raw, tm)), stream=True),
-                          timeout=28.0,
-                      )
-                      print(f"[proxy] slot={s} model={tm} stream=True status={r.status_code} dt={time.time()-t_req:.2f}s", flush=True)
-                      if r.status_code == 200:
-                          chosen = r; break
-                      err_txt = (await r.aread()).decode("utf-8", errors="replace")
-                      await r.aclose()
-                      if r.status_code == 400 and "api key" not in err_txt.lower():
-                          err_400 = _parse_err_json(err_txt); break
-                      _mark_err(s, tm, r.status_code, err_txt)
-                      last = f"HTTP {r.status_code}"
-                  except (asyncio.TimeoutError, httpx.HTTPError, ValueError) as e:
-                      is_to = isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException))
-                      _cd[(s, tm)] = time.time() + (600.0 if is_to else 30.0)
-                      last = type(e).__name__
-                      print(f"[proxy] slot={s} model={tm} stream=True exc={last} dt={time.time()-t_req:.2f}s", flush=True)
-                  await asyncio.sleep(0.25)
+              for wave in range(3):
+                  cands = [(s, tm) for tm in targets for s in _slots(tm, len(KEYS))]
+                  for s, tm in cands:
+                      t_req = time.time()
+                      try:
+                          r = await asyncio.wait_for(
+                              cl.send(cl.build_request("POST", URL, headers={"Authorization": f"Bearer {KEYS[s]}", "Content-Type": "application/json"}, json=_clean(raw, tm)), stream=True),
+                              timeout=45.0,
+                          )
+                          print(f"[proxy] slot={s} model={tm} stream=True status={r.status_code} dt={time.time()-t_req:.2f}s", flush=True)
+                          if r.status_code == 200:
+                              chosen = r; break
+                          err_txt = (await r.aread()).decode("utf-8", errors="replace")
+                          await r.aclose()
+                          if r.status_code == 400 and "api key" not in err_txt.lower():
+                              err_400 = _parse_err_json(err_txt); break
+                          _mark_err(s, tm, r.status_code, err_txt)
+                          last = f"HTTP {r.status_code}"
+                      except (asyncio.TimeoutError, httpx.HTTPError, ValueError) as e:
+                          is_to = isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException))
+                          _cd[(s, tm)] = time.time() + (90.0 if is_to else 30.0)
+                          last = type(e).__name__
+                          print(f"[proxy] slot={s} model={tm} stream=True exc={last} dt={time.time()-t_req:.2f}s", flush=True)
+                      await asyncio.sleep(0.25)
+                  if err_400 is not None or chosen is not None:
+                      break
+                  if wave < 2:
+                      await asyncio.sleep(22.0)
               if err_400 is not None:
                   await cl.aclose(); return JSONResponse(content=err_400, status_code=400)
               if chosen is None:
@@ -329,11 +343,70 @@ jobs:
           if [ -z "$RAW_TASKS" ]; then
             RAW_TASKS="wind-diaphragm-shear,seismic-diaphragm-shear,roof-deck-design,cooling-water-flush-plan"
           fi
-          TASK_ARG=""
-          if [ "$RAW_TASKS" != "all" ]; then
-            TASK_ARG="--tasks $RAW_TASKS"
-          fi
-          uv run python eval/run.py ../my-harness --env-file local.env --out runs/cloud-eval $TASK_ARG
+          TASK_LIST=$(RAW_TASKS="$RAW_TASKS" uv run python -c '
+          import os, yaml
+          raw = os.environ["RAW_TASKS"].strip()
+          if raw == "all":
+              data = yaml.safe_load(open("eval/dev_set.yaml", encoding="utf-8"))
+              print(" ".join(t["id"] for t in data["tasks"]))
+          else:
+              print(" ".join(x.strip() for x in raw.split(",") if x.strip()))
+          ')
+          mkdir -p runs/cloud-eval/diagnostics/agents
+          for T in $TASK_LIST; do
+            echo "=== [PLE SHARD] Running single task: $T ==="
+            df -h /
+            rm -rf "runs/task-$T"
+            uv run python eval/run.py ../my-harness --env-file local.env --trials 1 --attempts 1 --out "runs/task-$T" --tasks "$T" || true
+            for agent_dir in "runs/task-$T"/attempt*/jobs/dev/*/agent; do
+              if [ -d "$agent_dir" ]; then
+                task_tag="$(basename "$(dirname "$agent_dir")")"
+                mkdir -p "runs/cloud-eval/diagnostics/agents/$task_tag"
+                cp "$agent_dir"/serve.log "runs/cloud-eval/diagnostics/agents/$task_tag/" 2>/dev/null || true
+                cp "$agent_dir"/*.txt "runs/cloud-eval/diagnostics/agents/$task_tag/" 2>/dev/null || true
+              fi
+            done
+            TASK_OUT="runs/task-$T" uv run python - << 'PYMERGE'
+          import json, os, pathlib
+          tout = pathlib.Path(os.environ["TASK_OUT"])
+          cout = pathlib.Path("runs/cloud-eval")
+          cout.mkdir(parents=True, exist_ok=True)
+          r_src, r_dst = tout / "results.json", cout / "results.json"
+          if r_src.exists():
+              cur = json.loads(r_src.read_text(encoding="utf-8"))
+              if r_dst.exists():
+                  acc = json.loads(r_dst.read_text(encoding="utf-8"))
+                  by_id = {t["id"]: t for t in acc.get("tasks", [])}
+                  for t in cur.get("tasks", []):
+                      by_id[t["id"]] = t
+                  acc["tasks"] = list(by_id.values())
+                  vals = [float(t.get("score") or 0.0) for t in acc["tasks"]]
+                  acc["score"] = round(sum(vals) / len(vals), 6) if vals else 0.0
+                  acc["complete"] = all(bool(t.get("measured")) for t in acc["tasks"])
+                  r_dst.write_text(json.dumps(acc, indent=2), encoding="utf-8")
+              else:
+                  r_dst.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+          e_src, e_dst = tout / "export.json", cout / "export.json"
+          if e_src.exists():
+              ecur = json.loads(e_src.read_text(encoding="utf-8"))
+              if e_dst.exists():
+                  eacc = json.loads(e_dst.read_text(encoding="utf-8"))
+                  by_t = {r["task"]: r for r in eacc.get("rows", []) if isinstance(r, dict) and "task" in r}
+                  for r in ecur.get("rows", []):
+                      if isinstance(r, dict) and "task" in r:
+                          by_t[r["task"]] = r
+                  eacc["rows"] = list(by_t.values())
+                  e_dst.write_text(json.dumps(eacc, indent=2), encoding="utf-8")
+              else:
+                  e_dst.write_text(json.dumps(ecur, indent=2), encoding="utf-8")
+          PYMERGE
+            echo "=== [PLE SHARD] Pruning task caches & images after $T ==="
+            rm -rf "runs/task-$T" "$HOME/.cache/huggingface/hub" "$HOME/.cache/plebench/tasks"
+            docker container prune -f >/dev/null 2>&1 || true
+            docker images --format '{{.Repository}}:{{.Tag}}' | grep -E '^(plebench-task-|hb__)' | xargs -r docker rmi -f >/dev/null 2>&1 || true
+            docker builder prune -af >/dev/null 2>&1 || true
+            df -h /
+          done
 
       - name: Stage scrubbed diagnostics for artifact upload
         if: always()

@@ -31,7 +31,7 @@ from typing import Any
 import base_engine as be
 import taskbridge
 
-be.RETRY_WAITS = (4, 8, 16, 30, 45, 60, 90)
+be.RETRY_WAITS = (6, 12, 24, 40, 60, 75, 90, 120)
 MAX_EFFORT_MODELS = be.MAX_EFFORT_MODELS
 
 
@@ -49,9 +49,9 @@ SYNTH_EFFORT = _cap_effort(os.environ.get("SYNTH_EFFORT", be.EFFORT))
 VERIFY_EFFORT = _cap_effort(os.environ.get("VERIFY_EFFORT", be.EFFORT))
 DISCOVERY_TURNS = int(os.environ.get("DISCOVERY_TURNS", "2"))
 MAX_PLANNER_TURNS = int(os.environ.get("MAX_PLANNER_TURNS", "2"))
-MAX_WORKER_TURNS = int(os.environ.get("MAX_WORKER_TURNS", "14"))
+MAX_WORKER_TURNS = int(os.environ.get("MAX_WORKER_TURNS", "11"))
 MAX_VERIFY_TURNS = int(os.environ.get("MAX_VERIFY_TURNS", "2"))
-MAX_REPAIR_TURNS = int(os.environ.get("MAX_REPAIR_TURNS", "4"))
+MAX_REPAIR_TURNS = int(os.environ.get("MAX_REPAIR_TURNS", "3"))
 MAX_FIX_ROUNDS = int(os.environ.get("MAX_FIX_ROUNDS", "1"))
 
 PLAN_SHARE = 0.10
@@ -311,8 +311,7 @@ async def _solve_impl(session: taskbridge.Session) -> str:
         "Execution discipline:\n"
         "1. Use the Planner's `[WORKSPACE INVENTORY]` directly — do NOT re-run redundant `ls`/`find` commands.\n"
         "2. Batch data extraction and engineering calculations into comprehensive Python scripts (`python3`).\n"
-        "3. Write a complete, valid first version of EVERY required deliverable (including any `.zip`/`.xlsx`/`.ifc`/`.docx`/`.py`) "
-        "to its exact target path by Turn 5, then refine and re-verify in place."
+        "3. Write a complete, valid first version of EVERY required deliverable on disk (including exact target paths such as output/submission.zip, output/solution.py, submission/model.ifc, or files under /filesystem or /app/output — many graders ignore final_message.md and score 0 if target files are missing!) by Turn 3, then refine and re-verify in place."
     )
     worker = ParetoRoleAgent(
         session,
