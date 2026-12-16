@@ -40,7 +40,7 @@ jobs:
           android: true
           dotnet: true
           haskell: true
-          swap-storage: true
+          swap-storage: false
 
       - name: Checkout harness repository
         uses: actions/checkout@v4
