@@ -1,0 +1,32 @@
+### Deliverable Status
+* **Target File:** `/filesystem/Thelbridge_Verification_Memo_Item051_BlockC.docx` — **Not delivered on disk.** The worker phase reached its turn limit during document extraction, and the subsequent repair phase was interrupted by a `BadRequestError` before any file-generation or remaining-document inspection commands could run. Only the original template (`/filesystem/Thelbridge_Verification_Memo_TEMPLATE_v1.docx`) exists in `/filesystem`, alongside an intermediate text extraction file (`/tmp/geotech_spec_dwg.txt`) created during the final worker tool call.
+
+---
+
+### Records Inspected vs. Remaining Unaudited Records
+* **Inspected directly:**
+  * `Thelbridge_Verification_Memo_TEMPLATE_v1.docx`
+  * `Birchwood/PackageA/00_Program/Thelbridge_Verification_Register_PkgA.xlsx` (Item 051, `REVIEWER ASSIGNMENTS`, `REFERENCE VALUES`, `SCHEDULE`)
+  * `Birchwood/PackageA/00_Program/Project_Directory_Distribution_List.xlsx` (Rev.4, 06/30/2026)
+  * `Birchwood/PackageA/00_Program/Progress_Meeting_Minutes_026_20260709.docx`
+  * `Birchwood/PackageA/07_Correspondence/20260706_Marlbeck_Verification_Directive.eml` & `20260714_Kendrow_Pour_Readiness_Level3.eml`
+  * `Birchwood/PackageA/01_Geotech/Consolidation_Test_Data_D2435.xlsx` (`VMT-2025-0109-CON`)
+  * `Birchwood/PackageA/01_Geotech/Geotech_Index_Test_Data.xlsx`
+  * `Birchwood/PackageA/01_Geotech/Geotechnical_Investigation_Report_PkgA_Rev2.pdf` (`KGI-2024-0417 Rev.2`, Pages 1–12)
+  * `Birchwood/PackageA/02_Structural/Design_Basis_Memorandum_Rev2.pdf` (`CB-DBM-001 Rev.2`)
+  * `Birchwood/PackageA/02_Structural/Calcs/CB-GEO-007_Settlement_BlockC.xlsx` (Rev.0, 09/30/2025)
+  * `Birchwood/PackageA/05_Field/Settlement_Monitoring_BlockC.xlsx` (Rounds 1–15, 12/12/2025–06/26/2026)
+* **Not yet audited (due to turn limit / `BadRequestError`):** `Spec_312000_Earth_Moving_Rev3.pdf`, `S-101_Foundation_Plan_Rev4.pdf`, `S-201_Foundation_Sections_Details_Rev4.pdf`, `Geotechnical_Investigation_Report_PkgA_Rev2.pdf` (Pages 13–21), `Boring_Logs_and_GW_Monitoring_B01-B09.pdf`, `Field_Observation_Report_Excavation_Groundwater.pdf`, `Monthly_Progress_Report_014_June2026.pdf`, `Spec_033000_CIP_Concrete_Rev3.pdf`, `Daily_Field_Reports_Basement_20260628-0702.pdf`, `Submittal_31-DW-A_Dewatering_Plan_Rev1.pdf`, `Submittal_Register_PackageA.xlsx`, and `RFI_Log_PackageA.xlsx`.
+
+---
+
+### Key Technical Results (Package A Verification Register Item 051)
+1. **Basis Applied:** Per `Thelbridge_Verification_Register_PkgA.xlsx` (Item 051, due 07/20/2026), `20260706_Marlbeck_Verification_Directive.eml`, `CB-DBM-001 Rev.2` (§3, §7.3, §9), and `KGI-2024-0417 Rev.2` (§1), Block C spread footings bear on Stratum 1 sand (SP-SM, $\gamma = 118\text{ pcf}$) over an 18-ft-thick normally consolidated Stratum 2 CL clay layer (El. 738.0–El. 720.0, $\gamma = 120\text{ pcf}$, unconfined water table El. 742.0, confined aquifer head El. 738.0 below El. 720.0). Consolidation of Stratum 2 must be explicitly calculated by the EOR and verified against **1.0 in** total and **0.5 in** differential settlement limits.
+2. **Deficiency in `CB-GEO-007` Rev.0:** Sheet 3 computes only Schmertmann immediate/elastic settlement ($S_i = 0.90\text{ in}$ max at F-C6, $0.20\text{ in}$ max differential) and marks Block C *"SATISFACTORY"*. Sheet 4 (`Consolidation`) is uncomputed (`"Not computed. Serviceability taken from the immediate settlement result on Sheet 3"`), even though Sheet 5 transcribes the ASTM D2435 parameters from `VMT-2025-0109-CON`.
+3. **Independent 1D Consolidation Working:** Using the verified `VMT-2025-0109-CON` parameters ($H = 18\text{ ft} = 216\text{ in}$, $e_0 = 0.92$, $C_r = 0.045$, $C_c = 0.28$, $\sigma'_0 = 1,850\text{ psf}$, $\sigma'_p = 1,900\text{ psf}$, $\text{OCR} = 1.03$, mid-layer $\Delta\sigma = 900\text{ psf}$), final stress $\sigma'_f = 2,750\text{ psf} > \sigma'_p$:
+   * $S_{c,\text{recomp}} = \frac{0.045 \times 216}{1.92}\log_{10}(1900/1850) = 0.059\text{ in}$
+   * $S_{c,\text{virgin}} = \frac{0.28 \times 216}{1.92}\log_{10}(2750/1900) = 5.058\text{ in}$
+   * **Total 1D primary consolidation:** **$S_c = 5.12\text{ in}$** ($>5\times$ the $1.0\text{ in}$ total tolerance, excluding elastic distortion and secondary compression $S_s$).
+4. **Time-Rate & Field Monitoring Correlation:** With double drainage ($H_{dr} = 9\text{ ft}$) and virgin-range $c_v = 4.4 \times 10^{-4}\text{ cm}^2/\text{s}$ ($0.0409\text{ ft}^2/\text{day}$), $t_{50} \approx 390\text{ days}$ ($1.07\text{ yr}$) and $t_{90} \approx 1,679\text{ days}$ ($4.60\text{ yr}$). In `Settlement_Monitoring_BlockC.xlsx` (12/12/2025–06/26/2026), MP-7 (FTG-C7) reached **$-0.61\text{ in}$** ($0.30\text{ in}$ differential vs. MP-12 at $-0.31\text{ in}$), with the settlement rate accelerating monotonically from $-0.00214\text{ in/day}$ to $-0.00500\text{ in/day}$ and no deceleration—consistent with early-stage virgin consolidation rather than stabilized elastic settlement.
+5. **Additional Record Discrepancies Flagged:** `CB-GEO-007` references outdated `S-101 Rev.2` and BOD Rev.1 rather than `S-101 Rev.4` / `CB-DBM-001 Rev.2`; footing underside is listed as El. 740.5 ft in `CB-GEO-007` vs. El. 748 ± 2 ft in `DBM Rev.2` §9; the Boussinesq stress-overlap calculation ($\Delta\sigma = 900\text{ psf}$) and secondary compression ($C_\alpha$) are omitted; and unit weights/Atterberg limits differ slightly between `Geotech_Index_Test_Data.xlsx`, `VMT-2025-0109-CON`, and `KGI-2024-0417 Rev.2`.
+6. **Disposition & Pre-Closure Requirements:** Recommend Item 051 remain **Open / Hold (Not Verified)** as of 07/20/2026. Closure requires: (a) revised, sealed `CB-GEO-007` Rev.1 (full $S_c$, $S_s$, $t_{50}/t_{90}$, per-footing $\Delta\sigma$, `S-101`/`S-201` Rev.4 reconciliation, and remediation/mitigation evaluation) by **Gregory Nash, PE** (Calloway Braddock Structural Engineers, LLC); (b) geotechnical parameter and monitoring-curve reconciliation by **Alden Roscombe, PE** (Kelbrook Geotechnical, Inc.) and **Talia Brennard, PE** (Vantree Materials Testing, LLC); (c) updated post-06/26/2026 settlement readings by **Rowan Bay Constructors, Inc.** (**Steven Kendrow / Marcus Whitfield / Dennis Halloran, PLS**); and (d) Owner acceptance/directive on any mitigation or tolerance variance by **Rachel Marlbeck** (Thornbury State University).
