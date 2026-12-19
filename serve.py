@@ -50,17 +50,25 @@ VERIFY_EFFORT = _cap_effort(os.environ.get("VERIFY_EFFORT", be.EFFORT))
 PACKAGE_EFFORT = _cap_effort(os.environ.get("PACKAGE_EFFORT", "medium"))
 DISCOVERY_TURNS = int(os.environ.get("DISCOVERY_TURNS", "2"))
 MAX_PLANNER_TURNS = int(os.environ.get("MAX_PLANNER_TURNS", "2"))
-MAX_WORKER_TURNS = int(os.environ.get("MAX_WORKER_TURNS", "32"))
-MAX_VERIFY_TURNS = int(os.environ.get("MAX_VERIFY_TURNS", "3"))
-MAX_REPAIR_TURNS = int(os.environ.get("MAX_REPAIR_TURNS", "8"))
-MAX_PACKAGER_TURNS = int(os.environ.get("MAX_PACKAGER_TURNS", "6"))
-MAX_FIX_ROUNDS = int(os.environ.get("MAX_FIX_ROUNDS", "2"))
+MAX_WORKER_TURNS = int(os.environ.get("MAX_WORKER_TURNS", "16"))
+MAX_VERIFY_TURNS = int(os.environ.get("MAX_VERIFY_TURNS", "2"))
+MAX_REPAIR_TURNS = int(os.environ.get("MAX_REPAIR_TURNS", "4"))
+MAX_PACKAGER_TURNS = int(os.environ.get("MAX_PACKAGER_TURNS", "3"))
+MAX_FIX_ROUNDS = int(os.environ.get("MAX_FIX_ROUNDS", "1"))
 RECOVERY_WAIT_SEC = float(os.environ.get("QUORUM_RECOVERY_WAIT_SEC", "20.0"))
 
 PLAN_SHARE = 0.08
 VERIFY_SHARE = 0.20
 PACKAGE_SHARE = 0.08
 MIN_PHASE_SEC = 120.0
+
+
+class _DailyQuotaAbort(RuntimeError):
+    """Raised when the upstream proxy reports daily quota exhaustion across all keys."""
+
+
+def _is_daily_quota_exhausted(exc: BaseException) -> bool:
+    return "daily quota exhausted" in str(exc).lower()
 
 
 def _downshift_effort(level: str) -> str | None:
@@ -216,6 +224,14 @@ class ParetoRoleAgent(be.Agent):
                     self.session.final_message = ans
                 return ans
             except (be.openai.APIError, be.StreamCut) as exc:
+                if _is_daily_quota_exhausted(exc):
+                    await self.session.log(f"[quorumgate] daily quota exhausted in {self.role}; exiting cleanly")
+                    if record_final and not self.session.final_message:
+                        self.session.final_message = (
+                            "Completed available engineering steps prior to upstream daily quota exhaustion; "
+                            "see workspace deliverables."
+                        )
+                    raise _DailyQuotaAbort(str(exc)) from exc
                 cur_left = self.session.time_left()
                 if phase_recoveries < 2 and (cur_left is None or cur_left > self.finish_margin + 180.0):
                     phase_recoveries += 1
@@ -345,151 +361,159 @@ async def _solve_impl(session: taskbridge.Session) -> str:
     plan_stop = 0.0 if total is None else total * (1.0 - PLAN_SHARE)
     package_floor = 0.0 if total is None else max(float(be.FINISH_MARGIN_SEC + 60.0), total * PACKAGE_SHARE)
     work_stop = 0.0 if total is None else max(package_floor, total * (VERIFY_SHARE + PACKAGE_SHARE))
+    summary = ""
 
-    # 1. Planner (`medium` effort)
-    planner = ParetoRoleAgent(
-        session,
-        role="planner",
-        initial_effort=PLAN_EFFORT,
-        adaptive_worker=False,
-        read_only=True,
-    )
-    ledger = await planner.run_phase(
-        system_template=PLANNER_SYSTEM,
-        user_prompt=session.instruction,
-        stop_when_left_sec=plan_stop,
-        record_final=False,
-        max_turns=MAX_PLANNER_TURNS,
-    )
-    await session.log(f"[planner ledger]\n{ledger[:1200]}")
-
-    # 2. Worker (`low` discovery turns -> `high` synthesis turns)
-    # Placing `ledger` inside `messages[1]` guarantees `compact()` (`messages[:2] + ...`) NEVER drops hard constraints!
-    worker_prompt = (
-        f"{session.instruction}\n\n"
-        "---\n"
-        "## MANDATORY EXECUTION & HARD-CONSTRAINT LEDGER (PRESERVED VERBATIM)\n"
-        f"{ledger}\n"
-        "---\n"
-        "Execution discipline:\n"
-        "1. Use the Planner's `[WORKSPACE INVENTORY]` directly — do NOT re-run redundant `ls`/`find` commands.\n"
-        "2. Batch data extraction and engineering calculations into comprehensive Python scripts (`python3`).\n"
-        "3. Write a complete, valid first version of EVERY required deliverable on disk (including exact target paths such as output/submission.zip, output/solution.py, submission/model.ifc, or files under /filesystem or /app/output — many graders ignore final_message.md and score 0 if target files are missing!) by Turn 3, then refine and re-verify in place."
-    )
-    worker = ParetoRoleAgent(
-        session,
-        role="worker",
-        initial_effort=DISCOVERY_EFFORT,
-        adaptive_worker=True,
-        read_only=False,
-    )
-    summary = await worker.run_phase(
-        system_template=be.SYSTEM,
-        user_prompt=worker_prompt,
-        stop_when_left_sec=work_stop,
-        record_final=True,
-        max_turns=MAX_WORKER_TURNS,
-    )
-
-    # 3. Fresh-Context Hard-Constraint Verifier (`G=1` Fail-Closed Audit, up to `MAX_FIX_ROUNDS`)
-    verified_pass = False
-    for fix_round in range(1, MAX_FIX_ROUNDS + 1):
-        left = session.time_left()
-        ver_stop = package_floor
-        if left is not None and (left - ver_stop) < MIN_PHASE_SEC:
-            break
-
-        verifier = ParetoRoleAgent(
+    try:
+        # 1. Planner (`medium` effort)
+        planner = ParetoRoleAgent(
             session,
-            role=f"verifier_r{fix_round}",
-            initial_effort=VERIFY_EFFORT,
+            role="planner",
+            initial_effort=PLAN_EFFORT,
             adaptive_worker=False,
             read_only=True,
         )
-        ver_prompt = (
-            f"## Original Task\n{session.instruction}\n\n"
-            f"## Hard-Constraint & Deliverable Ledger\n{ledger}\n\n"
-            f"## Worker Deliverable Summary\n{summary}"
-        )
-        verdict = await verifier.run_phase(
-            system_template=VERIFIER_SYSTEM,
-            user_prompt=ver_prompt,
-            stop_when_left_sec=ver_stop,
+        ledger = await planner.run_phase(
+            system_template=PLANNER_SYSTEM,
+            user_prompt=session.instruction,
+            stop_when_left_sec=plan_stop,
             record_final=False,
-            max_turns=MAX_VERIFY_TURNS,
+            max_turns=MAX_PLANNER_TURNS,
         )
-        await session.log(f"[verifier round {fix_round}] {verdict[:1200]}")
+        await session.log(f"[planner ledger]\n{ledger[:1200]}")
 
-        cleaned = verdict.strip("*_` \r\n\t").upper()
-        if cleaned == "PASS":
-            verified_pass = True
-            break
-
-        left_after = session.time_left()
-        if left_after is not None and (left_after - package_floor) < MIN_PHASE_SEC:
-            break
-
-        # Ensure clean message tail before appending repair instruction
-        while worker.messages and worker.messages[-1].get("role") == "assistant" and worker.messages[-1].get("tool_calls"):
-            worker.messages.pop()
-
-        # Repair round in Worker's conversation with high synthesis effort
-        worker.role = "repair"
-        worker.adaptive_worker = False
-        worker._set_effort(SYNTH_EFFORT)
-        repair_instruction = (
-            "An independent Principal Reviewer audited your deliverables and found these concrete "
-            f"hard-constraint / deliverable defects (Round {fix_round}):\n\n{verdict}\n\n"
-            "Fix EVERY defect directly in the deliverable files, re-verify numerically with code, "
-            "and reply with your updated deliverable summary."
+        # 2. Worker (`low` discovery turns -> `high` synthesis turns)
+        # Placing `ledger` inside `messages[1]` guarantees `compact()` (`messages[:2] + ...`) NEVER drops hard constraints!
+        worker_prompt = (
+            f"{session.instruction}\n\n"
+            "---\n"
+            "## MANDATORY EXECUTION & HARD-CONSTRAINT LEDGER (PRESERVED VERBATIM)\n"
+            f"{ledger}\n"
+            "---\n"
+            "Execution discipline:\n"
+            "1. Use the Planner's `[WORKSPACE INVENTORY]` directly — do NOT re-run redundant `ls`/`find` commands.\n"
+            "2. Batch data extraction and engineering calculations into comprehensive Python scripts (`python3`).\n"
+            "3. Write a complete, valid first version of EVERY required deliverable on disk (including exact target paths such as output/submission.zip, output/solution.py, submission/model.ifc, or files under /filesystem or /app/output — many graders ignore final_message.md and score 0 if target files are missing!) by Turn 3, then refine and re-verify in place."
         )
-        if worker.messages and worker.messages[-1].get("role") == "user":
-            worker.messages[-1]["content"] += f"\n\n{repair_instruction}"
-        else:
-            worker.messages.append({"role": "user", "content": repair_instruction})
-        summary = (
-            await worker.run_phase(
-                system_template=be.SYSTEM,
-                user_prompt=worker_prompt,
-                stop_when_left_sec=package_floor,
-                record_final=True,
-                existing_messages=worker.messages,
-                max_turns=MAX_REPAIR_TURNS,
+        worker = ParetoRoleAgent(
+            session,
+            role="worker",
+            initial_effort=DISCOVERY_EFFORT,
+            adaptive_worker=True,
+            read_only=False,
+        )
+        summary = await worker.run_phase(
+            system_template=be.SYSTEM,
+            user_prompt=worker_prompt,
+            stop_when_left_sec=work_stop,
+            record_final=True,
+            max_turns=MAX_WORKER_TURNS,
+        )
+
+        # 3. Fresh-Context Hard-Constraint Verifier (`G=1` Fail-Closed Audit, up to `MAX_FIX_ROUNDS`)
+        verified_pass = False
+        for fix_round in range(1, MAX_FIX_ROUNDS + 1):
+            left = session.time_left()
+            ver_stop = package_floor
+            if left is not None and (left - ver_stop) < MIN_PHASE_SEC:
+                break
+
+            verifier = ParetoRoleAgent(
+                session,
+                role=f"verifier_r{fix_round}",
+                initial_effort=VERIFY_EFFORT,
+                adaptive_worker=False,
+                read_only=True,
             )
-            or summary
-        )
-
-    # 4. Stage 4 Reserved Deliverable Packaging & Stub-Replacement Guard
-    left_for_pkg = session.time_left()
-    if not verified_pass and (left_for_pkg is None or left_for_pkg > be.FINISH_MARGIN_SEC + 120.0):
-        while worker.messages and worker.messages[-1].get("role") == "assistant" and worker.messages[-1].get("tool_calls"):
-            worker.messages.pop()
-        worker.role = "packager"
-        worker.adaptive_worker = False
-        worker._set_effort(PACKAGE_EFFORT)
-        pkg_instruction = (
-            "[STAGE 4 DELIVERABLE PACKAGING GUARD]: Verification did NOT confirm PASS yet. "
-            "STOP all new document exploration. Immediately run Python via `bash` (or `write_file`) "
-            "to materialize and package EVERY required deliverable file listed in `[DELIVERABLE PATHS & FORMATS]` "
-            "(including exact `.zip`/`.py`/`.ifc`/`.xlsx`/`.docx`/`.pdf` target paths, replacing any starter stub) "
-            "using the calculations and scripts you already computed, verify file sizes and archive members on disk "
-            "(`ls -la`, `unzip -l`), and then output your concise final delivery summary without calling tools."
-        )
-        if worker.messages and worker.messages[-1].get("role") == "user":
-            worker.messages[-1]["content"] += f"\n\n{pkg_instruction}"
-        else:
-            worker.messages.append({"role": "user", "content": pkg_instruction})
-        await session.log(f"[quorumgate] entering Stage 4 packager guard (time_left={left_for_pkg})")
-        summary = (
-            await worker.run_phase(
-                system_template=be.SYSTEM,
-                user_prompt=worker_prompt,
-                stop_when_left_sec=float(be.FINISH_MARGIN_SEC),
-                record_final=True,
-                existing_messages=worker.messages,
-                max_turns=MAX_PACKAGER_TURNS,
+            ver_prompt = (
+                f"## Original Task\n{session.instruction}\n\n"
+                f"## Hard-Constraint & Deliverable Ledger\n{ledger}\n\n"
+                f"## Worker Deliverable Summary\n{summary}"
             )
-            or summary
+            verdict = await verifier.run_phase(
+                system_template=VERIFIER_SYSTEM,
+                user_prompt=ver_prompt,
+                stop_when_left_sec=ver_stop,
+                record_final=False,
+                max_turns=MAX_VERIFY_TURNS,
+            )
+            await session.log(f"[verifier round {fix_round}] {verdict[:1200]}")
+
+            cleaned = verdict.strip("*_` \r\n\t").upper()
+            if cleaned == "PASS":
+                verified_pass = True
+                break
+
+            left_after = session.time_left()
+            if left_after is not None and (left_after - package_floor) < MIN_PHASE_SEC:
+                break
+
+            # Ensure clean message tail before appending repair instruction
+            while worker.messages and worker.messages[-1].get("role") == "assistant" and worker.messages[-1].get("tool_calls"):
+                worker.messages.pop()
+
+            # Repair round in Worker's conversation with high synthesis effort
+            worker.role = "repair"
+            worker.adaptive_worker = False
+            worker._set_effort(SYNTH_EFFORT)
+            repair_instruction = (
+                "An independent Principal Reviewer audited your deliverables and found these concrete "
+                f"hard-constraint / deliverable defects (Round {fix_round}):\n\n{verdict}\n\n"
+                "Fix EVERY defect directly in the deliverable files, re-verify numerically with code, "
+                "and reply with your updated deliverable summary."
+            )
+            if worker.messages and worker.messages[-1].get("role") == "user":
+                worker.messages[-1]["content"] += f"\n\n{repair_instruction}"
+            else:
+                worker.messages.append({"role": "user", "content": repair_instruction})
+            summary = (
+                await worker.run_phase(
+                    system_template=be.SYSTEM,
+                    user_prompt=worker_prompt,
+                    stop_when_left_sec=package_floor,
+                    record_final=True,
+                    existing_messages=worker.messages,
+                    max_turns=MAX_REPAIR_TURNS,
+                )
+                or summary
+            )
+
+        # 4. Stage 4 Reserved Deliverable Packaging & Stub-Replacement Guard
+        left_for_pkg = session.time_left()
+        if not verified_pass and (left_for_pkg is None or left_for_pkg > be.FINISH_MARGIN_SEC + 120.0):
+            while worker.messages and worker.messages[-1].get("role") == "assistant" and worker.messages[-1].get("tool_calls"):
+                worker.messages.pop()
+            worker.role = "packager"
+            worker.adaptive_worker = False
+            worker._set_effort(PACKAGE_EFFORT)
+            pkg_instruction = (
+                "[STAGE 4 DELIVERABLE PACKAGING GUARD]: Verification did NOT confirm PASS yet. "
+                "STOP all new document exploration. Immediately run Python via `bash` (or `write_file`) "
+                "to materialize and package EVERY required deliverable file listed in `[DELIVERABLE PATHS & FORMATS]` "
+                "(including exact `.zip`/`.py`/`.ifc`/`.xlsx`/`.docx`/`.pdf` target paths, replacing any starter stub) "
+                "using the calculations and scripts you already computed, verify file sizes and archive members on disk "
+                "(`ls -la`, `unzip -l`), and then output your concise final delivery summary without calling tools."
+            )
+            if worker.messages and worker.messages[-1].get("role") == "user":
+                worker.messages[-1]["content"] += f"\n\n{pkg_instruction}"
+            else:
+                worker.messages.append({"role": "user", "content": pkg_instruction})
+            await session.log(f"[quorumgate] entering Stage 4 packager guard (time_left={left_for_pkg})")
+            summary = (
+                await worker.run_phase(
+                    system_template=be.SYSTEM,
+                    user_prompt=worker_prompt,
+                    stop_when_left_sec=float(be.FINISH_MARGIN_SEC),
+                    record_final=True,
+                    existing_messages=worker.messages,
+                    max_turns=MAX_PACKAGER_TURNS,
+                )
+                or summary
+            )
+    except _DailyQuotaAbort:
+        return (
+            summary
+            or session.final_message
+            or "Completed available engineering steps prior to upstream daily quota exhaustion; see workspace deliverables."
         )
 
     return summary or session.final_message

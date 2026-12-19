@@ -116,29 +116,39 @@ jobs:
               if not a.startswith("Bearer ") or not hmac.compare_digest(a[7:].strip(), PROXY_KEY):
                   raise HTTPException(status_code=401, detail="Unauthorized")
 
-          def _slots(tm, limit=12):
+          def _slots(tm, limit=4):
               global _idx
               now = time.time()
-              h, c = [], []
+              h = []
               for off in range(len(KEYS)):
                   s = (_idx + off) % len(KEYS)
-                  if s in _dead: continue
-                  exp = _cd.get((s, tm), 0.0)
-                  (h if exp <= now else c).append((exp, s))
-              if KEYS: _idx = (_idx + 1) % len(KEYS)
-              c.sort(key=lambda x: x[0])
-              return ([s for _, s in h] + [s for _, s in c])[:limit]
+                  if s in _dead:
+                      continue
+                  if _cd.get((s, tm), 0.0) <= now:
+                      h.append(s)
+              if KEYS:
+                  _idx = (_idx + 1) % len(KEYS)
+              return h[:limit]
+
+          def _min_cooldown(tm):
+              now = time.time()
+              waits = []
+              for s in range(len(KEYS)):
+                  if s in _dead:
+                      continue
+                  waits.append(max(0.0, _cd.get((s, tm), 0.0) - now))
+              return min(waits) if waits else None
 
           def _mark_err(s, tm, code, body_txt=""):
               low = body_txt.lower()
-              if code in (401, 403) or (code == 400 and "api key" in low):
+              if code in (401, 403) or (code == 400 and "api key" in low) or "free tier is not available" in low:
                   _dead.add(s)
-              elif code == 429 and ("per day" in low or "perday" in low or "per_day" in low):
+              elif code == 429 and any(tok in low for tok in ("per day", "perday", "per_day", "generaterequestsperday")):
                   _cd[(s, tm)] = time.time() + 36000.0
               elif code == 429:
-                  _cd[(s, tm)] = time.time() + 62.0
+                  _cd[(s, tm)] = time.time() + 65.0
               elif code in (500, 502, 503, 504):
-                  _cd[(s, tm)] = time.time() + 25.0
+                  _cd[(s, tm)] = time.time() + 45.0
 
           def _parse_err_json(body_txt):
               try:
@@ -206,7 +216,15 @@ jobs:
                   async with httpx.AsyncClient(timeout=httpx.Timeout(read_sec, connect=15.0)) as cl:
                       last = "no keys"
                       for wave in range(3):
-                          cands = [(s, tm) for tm in targets for s in _slots(tm, 8)]
+                          waits = [w for w in (_min_cooldown(tm) for tm in targets) if w is not None]
+                          if not waits:
+                              raise HTTPException(502, "All API keys dead/invalid")
+                          min_w = min(waits)
+                          if min_w > 120.0:
+                              raise HTTPException(429, f"Daily quota exhausted across all keys (retry in {int(min_w)}s)")
+                          if min_w > 0.0:
+                              await asyncio.sleep(min_w + 0.5)
+                          cands = [(s, tm) for tm in targets for s in _slots(tm, 4)]
                           for s, tm in cands:
                               if await request.is_disconnected():
                                   return JSONResponse(content={"error": {"message": "client disconnected"}}, status_code=499)
@@ -231,14 +249,22 @@ jobs:
                               if d is not None:
                                   d["model"] = req_model
                                   return JSONResponse(content=d, status_code=200)
-                              await asyncio.sleep(0.25)
+                              await asyncio.sleep(1.5)
                           if wave < 2:
                               await asyncio.sleep(15.0)
                       raise HTTPException(502, f"Upstreams failed: {last}")
               cl = httpx.AsyncClient(timeout=httpx.Timeout(480.0, connect=15.0))
               chosen = None; err_400 = None; last = "no keys"
               for wave in range(3):
-                  cands = [(s, tm) for tm in targets for s in _slots(tm, 8)]
+                  waits = [w for w in (_min_cooldown(tm) for tm in targets) if w is not None]
+                  if not waits:
+                      await cl.aclose(); raise HTTPException(502, "All API keys dead/invalid")
+                  min_w = min(waits)
+                  if min_w > 120.0:
+                      await cl.aclose(); raise HTTPException(429, f"Daily quota exhausted across all keys (retry in {int(min_w)}s)")
+                  if min_w > 0.0:
+                      await asyncio.sleep(min_w + 0.5)
+                  cands = [(s, tm) for tm in targets for s in _slots(tm, 4)]
                   for s, tm in cands:
                       if await request.is_disconnected():
                           await cl.aclose(); raise HTTPException(499, "Client disconnected")
@@ -262,7 +288,7 @@ jobs:
                           _cd[(s, tm)] = time.time() + (90.0 if is_to else 30.0)
                           last = type(e).__name__
                           print(f"[proxy] slot={s} model={tm} stream=True exc={last} dt={time.time()-t_req:.2f}s", flush=True)
-                      await asyncio.sleep(0.25)
+                      await asyncio.sleep(1.5)
                   if err_400 is not None or chosen is not None:
                       break
                   if wave < 2:
