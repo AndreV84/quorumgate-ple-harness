@@ -128,6 +128,20 @@ class ParetoRoleAgent(be.Agent):
         if self.effort or self.turn_index == 0:
             self.effort = {"reasoning_effort": _cap_effort(level)}
 
+    async def stream(
+        self,
+        messages: list[dict[str, Any]],
+        tool_choice: str,
+        reserve: float,
+        head: str | None = None,
+    ) -> be.Reply:
+        try:
+            return await super().stream(messages, tool_choice, reserve, head)
+        except be.openai.APIStatusError as exc:
+            if _is_daily_quota_exhausted(exc):
+                raise _DailyQuotaAbort(str(exc)) from exc
+            raise
+
     async def complete(
         self,
         tool_choice: str = "auto",
@@ -223,8 +237,8 @@ class ParetoRoleAgent(be.Agent):
                 if record_final and ans:
                     self.session.final_message = ans
                 return ans
-            except (be.openai.APIError, be.StreamCut) as exc:
-                if _is_daily_quota_exhausted(exc):
+            except (be.openai.APIError, be.StreamCut, _DailyQuotaAbort) as exc:
+                if isinstance(exc, _DailyQuotaAbort) or _is_daily_quota_exhausted(exc):
                     await self.session.log(f"[quorumgate] daily quota exhausted in {self.role}; exiting cleanly")
                     if record_final and not self.session.final_message:
                         self.session.final_message = (
