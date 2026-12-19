@@ -47,16 +47,26 @@ PLAN_EFFORT = _cap_effort(os.environ.get("PLAN_EFFORT", "medium"))
 DISCOVERY_EFFORT = _cap_effort(os.environ.get("DISCOVERY_EFFORT", "low"))
 SYNTH_EFFORT = _cap_effort(os.environ.get("SYNTH_EFFORT", be.EFFORT))
 VERIFY_EFFORT = _cap_effort(os.environ.get("VERIFY_EFFORT", be.EFFORT))
+PACKAGE_EFFORT = _cap_effort(os.environ.get("PACKAGE_EFFORT", "medium"))
 DISCOVERY_TURNS = int(os.environ.get("DISCOVERY_TURNS", "2"))
 MAX_PLANNER_TURNS = int(os.environ.get("MAX_PLANNER_TURNS", "2"))
-MAX_WORKER_TURNS = int(os.environ.get("MAX_WORKER_TURNS", "11"))
-MAX_VERIFY_TURNS = int(os.environ.get("MAX_VERIFY_TURNS", "2"))
-MAX_REPAIR_TURNS = int(os.environ.get("MAX_REPAIR_TURNS", "3"))
-MAX_FIX_ROUNDS = int(os.environ.get("MAX_FIX_ROUNDS", "1"))
+MAX_WORKER_TURNS = int(os.environ.get("MAX_WORKER_TURNS", "32"))
+MAX_VERIFY_TURNS = int(os.environ.get("MAX_VERIFY_TURNS", "3"))
+MAX_REPAIR_TURNS = int(os.environ.get("MAX_REPAIR_TURNS", "8"))
+MAX_PACKAGER_TURNS = int(os.environ.get("MAX_PACKAGER_TURNS", "6"))
+MAX_FIX_ROUNDS = int(os.environ.get("MAX_FIX_ROUNDS", "2"))
+RECOVERY_WAIT_SEC = float(os.environ.get("QUORUM_RECOVERY_WAIT_SEC", "20.0"))
 
-PLAN_SHARE = 0.10
-VERIFY_SHARE = 0.22
+PLAN_SHARE = 0.08
+VERIFY_SHARE = 0.20
+PACKAGE_SHARE = 0.08
 MIN_PHASE_SEC = 120.0
+
+
+def _downshift_effort(level: str) -> str | None:
+    """Steps reasoning effort down one notch for transient upstream error recovery."""
+    cur = level.strip().lower()
+    return {"max": "high", "high": "medium", "medium": "low"}.get(cur)
 
 PLANNER_SYSTEM = """You are the Lead Principal Engineer planning a physical-engineering deliverable in a Linux container ({workdir}) with no internet access.{mcp}
 
@@ -72,7 +82,8 @@ VERIFIER_SYSTEM = """You are an independent Principal Engineering Peer Reviewer 
 You have a clean context containing ONLY the original task, the `[HARD CONSTRAINTS G=1]` ledger, and the Worker's summary.
 Rules:
 1. Run 1 comprehensive Python audit script via `bash` (plus `read_file` if needed) to verify:
-   - Exact deliverable path existence, non-empty valid formatting (zip/xlsx/docx/pdf/json/csv/dxf/ifc), and required archive contents,
+   - Exact deliverable path existence and `os.path.getsize(path) > 0` for EVERY target under `[DELIVERABLE PATHS & FORMATS]`,
+   - Valid archive formatting (`zipfile.ZipFile(p).testzip() is None` with non-empty expected inner files) and non-stub outputs (fail if starter stub text like `stub was never replaced` remains),
    - 100% of hard safety & feasibility constraints (`G=1`),
    - Unit conversions (kN vs N, MPa vs Pa, mm vs m, kVA vs W, psf vs kPa, etc.).
    Do NOT modify deliverable files yourself.
@@ -114,12 +125,20 @@ class ParetoRoleAgent(be.Agent):
         tool_choice: str = "auto",
         reserve: float | None = None,
         head: str | None = None,
+        messages_override: list[dict[str, Any]] | None = None,
     ) -> Any:
         self.turn_index += 1
         if self.adaptive_worker and self.effort:
             target_eff = DISCOVERY_EFFORT if self.turn_index <= DISCOVERY_TURNS else SYNTH_EFFORT
             self.effort = {"reasoning_effort": target_eff}
-        return await super().complete(tool_choice=tool_choice, reserve=reserve, head=head)
+        if messages_override is None:
+            return await super().complete(tool_choice=tool_choice, reserve=reserve, head=head)
+        orig_messages = self.messages
+        self.messages = messages_override
+        try:
+            return await super().complete(tool_choice=tool_choice, reserve=reserve, head=head)
+        finally:
+            self.messages = orig_messages
 
     async def run_phase(
         self,
@@ -154,6 +173,7 @@ class ParetoRoleAgent(be.Agent):
 
         nudges, head = 0, ""
         phase_turns = 0
+        phase_recoveries = 0
         while True:
             phase_turns += 1
             left = self.session.time_left()
@@ -164,22 +184,54 @@ class ParetoRoleAgent(be.Agent):
                 return ans
 
             over_turn_cap = max_turns is not None and phase_turns > max_turns
-            if over_turn_cap and self.messages and self.messages[-1].get("role") != "user":
-                self.messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Turn budget for {self.role} phase reached. Do NOT call any tools; "
-                            "reply now with your complete structured response based on the findings above."
-                        ),
-                    }
-                )
+            cap_messages: list[dict[str, Any]] | None = None
+            if over_turn_cap:
+                cap_messages = list(self.messages)
+                if cap_messages and cap_messages[-1].get("role") != "user":
+                    cap_messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Turn budget for {self.role} phase reached. Do NOT call any tools; "
+                                "reply now with your complete structured response based on the findings above."
+                            ),
+                        }
+                    )
             try:
                 if over_turn_cap:
-                    reply = await self.complete(tool_choice="none", head=head)
+                    reply = await self.complete(tool_choice="none", head=head, messages_override=cap_messages)
                 else:
                     reply = await self.complete(head=head)
-            except (be.OutOfTime, be.CutOff, be.openai.APIError, be.StreamCut) as exc:
+            except (be.OutOfTime, be.CutOff) as exc:
+                await self.session.log(
+                    f"[quorumgate] deadline/cutoff in {self.role}: {type(exc).__name__}: {str(exc)[:240]}"
+                )
+                ans = await self.finish(f"Phase {self.role} interrupted ({type(exc).__name__}).")
+                if not ans and record_final:
+                    ans = (
+                        self.session.final_message
+                        or "Completed available engineering steps prior to deadline; see workspace deliverables."
+                    )
+                if record_final and ans:
+                    self.session.final_message = ans
+                return ans
+            except (be.openai.APIError, be.StreamCut) as exc:
+                cur_left = self.session.time_left()
+                if phase_recoveries < 2 and (cur_left is None or cur_left > self.finish_margin + 180.0):
+                    phase_recoveries += 1
+                    cur_eff = self.effort.get("reasoning_effort", "")
+                    next_eff = _downshift_effort(cur_eff) if cur_eff else None
+                    await self.session.log(
+                        f"[quorumgate] transient error in {self.role} ({type(exc).__name__}); "
+                        f"recovery {phase_recoveries}/2 (effort {cur_eff or 'default'}->{next_eff or cur_eff or 'default'})"
+                    )
+                    if next_eff and self.effort:
+                        self.adaptive_worker = False
+                        self._set_effort(next_eff)
+                    phase_turns = max(0, phase_turns - 1)
+                    if RECOVERY_WAIT_SEC > 0:
+                        await asyncio.sleep(RECOVERY_WAIT_SEC)
+                    continue
                 await self.session.log(
                     f"[quorumgate] model error in {self.role}: {type(exc).__name__}: {str(exc)[:240]}"
                 )
@@ -246,10 +298,20 @@ class ParetoRoleAgent(be.Agent):
             if left is not None:
                 rem_phase = max(0, int((left - self.finish_margin) // 60))
                 self.messages[-1]["content"] += f"\n[{rem_phase} minutes left in {self.role} phase]"
-            if max_turns is not None and phase_turns == max_turns - 1 and self.role in ("worker", "repair"):
-                self.messages[-1]["content"] += (
-                    "\n[FINAL TOOL TURN IN THIS PHASE: write/update all deliverable files on disk NOW before concluding.]"
-                )
+            if self.role in ("worker", "repair"):
+                if self.role == "worker" and phase_turns == 6:
+                    self.messages[-1]["content"] += (
+                        "\n[DELIVERABLE CHECKPOINT (TURN 6): Create/populate initial real deliverables "
+                        "at the exact paths in `[DELIVERABLE PATHS & FORMATS]` now — do not defer file creation to the end.]"
+                    )
+                elif max_turns is not None and phase_turns == max(1, max_turns - 3):
+                    self.messages[-1]["content"] += (
+                        "\n[3 TOOL TURNS REMAINING: finalize computations and write/replace all stub deliverable files on disk now.]"
+                    )
+                elif max_turns is not None and phase_turns == max(1, max_turns - 1):
+                    self.messages[-1]["content"] += (
+                        "\n[FINAL TOOL TURN IN THIS PHASE: write/update all deliverable files on disk NOW before concluding.]"
+                    )
             if self.prompt_tokens > self.compact_at():
                 await self.compact()
 
@@ -281,7 +343,8 @@ async def _solve_impl(session: taskbridge.Session) -> str:
 
     total = session.time_left()
     plan_stop = 0.0 if total is None else total * (1.0 - PLAN_SHARE)
-    work_stop = 0.0 if total is None else total * VERIFY_SHARE
+    package_floor = 0.0 if total is None else max(float(be.FINISH_MARGIN_SEC + 60.0), total * PACKAGE_SHARE)
+    work_stop = 0.0 if total is None else max(package_floor, total * (VERIFY_SHARE + PACKAGE_SHARE))
 
     # 1. Planner (`medium` effort)
     planner = ParetoRoleAgent(
@@ -329,9 +392,10 @@ async def _solve_impl(session: taskbridge.Session) -> str:
     )
 
     # 3. Fresh-Context Hard-Constraint Verifier (`G=1` Fail-Closed Audit, up to `MAX_FIX_ROUNDS`)
+    verified_pass = False
     for fix_round in range(1, MAX_FIX_ROUNDS + 1):
         left = session.time_left()
-        ver_stop = 0.0 if total is None else max(be.FINISH_MARGIN_SEC, total * (VERIFY_SHARE / 2.5))
+        ver_stop = package_floor
         if left is not None and (left - ver_stop) < MIN_PHASE_SEC:
             break
 
@@ -358,27 +422,64 @@ async def _solve_impl(session: taskbridge.Session) -> str:
 
         cleaned = verdict.strip("*_` \r\n\t").upper()
         if cleaned == "PASS":
+            verified_pass = True
             break
 
         left_after = session.time_left()
-        if left_after is not None and (left_after - be.FINISH_MARGIN_SEC) < MIN_PHASE_SEC:
+        if left_after is not None and (left_after - package_floor) < MIN_PHASE_SEC:
             break
+
+        # Ensure clean message tail before appending repair instruction
+        while worker.messages and worker.messages[-1].get("role") == "assistant" and worker.messages[-1].get("tool_calls"):
+            worker.messages.pop()
 
         # Repair round in Worker's conversation with high synthesis effort
         worker.role = "repair"
         worker.adaptive_worker = False
         worker._set_effort(SYNTH_EFFORT)
-        worker.messages.append(
-            {
-                "role": "user",
-                "content": (
-                    "An independent Principal Reviewer audited your deliverables and found these concrete "
-                    f"hard-constraint / deliverable defects (Round {fix_round}):\n\n{verdict}\n\n"
-                    "Fix EVERY defect directly in the deliverable files, re-verify numerically with code, "
-                    "and reply with your updated deliverable summary."
-                ),
-            }
+        repair_instruction = (
+            "An independent Principal Reviewer audited your deliverables and found these concrete "
+            f"hard-constraint / deliverable defects (Round {fix_round}):\n\n{verdict}\n\n"
+            "Fix EVERY defect directly in the deliverable files, re-verify numerically with code, "
+            "and reply with your updated deliverable summary."
         )
+        if worker.messages and worker.messages[-1].get("role") == "user":
+            worker.messages[-1]["content"] += f"\n\n{repair_instruction}"
+        else:
+            worker.messages.append({"role": "user", "content": repair_instruction})
+        summary = (
+            await worker.run_phase(
+                system_template=be.SYSTEM,
+                user_prompt=worker_prompt,
+                stop_when_left_sec=package_floor,
+                record_final=True,
+                existing_messages=worker.messages,
+                max_turns=MAX_REPAIR_TURNS,
+            )
+            or summary
+        )
+
+    # 4. Stage 4 Reserved Deliverable Packaging & Stub-Replacement Guard
+    left_for_pkg = session.time_left()
+    if not verified_pass and (left_for_pkg is None or left_for_pkg > be.FINISH_MARGIN_SEC + 120.0):
+        while worker.messages and worker.messages[-1].get("role") == "assistant" and worker.messages[-1].get("tool_calls"):
+            worker.messages.pop()
+        worker.role = "packager"
+        worker.adaptive_worker = False
+        worker._set_effort(PACKAGE_EFFORT)
+        pkg_instruction = (
+            "[STAGE 4 DELIVERABLE PACKAGING GUARD]: Verification did NOT confirm PASS yet. "
+            "STOP all new document exploration. Immediately run Python via `bash` (or `write_file`) "
+            "to materialize and package EVERY required deliverable file listed in `[DELIVERABLE PATHS & FORMATS]` "
+            "(including exact `.zip`/`.py`/`.ifc`/`.xlsx`/`.docx`/`.pdf` target paths, replacing any starter stub) "
+            "using the calculations and scripts you already computed, verify file sizes and archive members on disk "
+            "(`ls -la`, `unzip -l`), and then output your concise final delivery summary without calling tools."
+        )
+        if worker.messages and worker.messages[-1].get("role") == "user":
+            worker.messages[-1]["content"] += f"\n\n{pkg_instruction}"
+        else:
+            worker.messages.append({"role": "user", "content": pkg_instruction})
+        await session.log(f"[quorumgate] entering Stage 4 packager guard (time_left={left_for_pkg})")
         summary = (
             await worker.run_phase(
                 system_template=be.SYSTEM,
@@ -386,7 +487,7 @@ async def _solve_impl(session: taskbridge.Session) -> str:
                 stop_when_left_sec=float(be.FINISH_MARGIN_SEC),
                 record_final=True,
                 existing_messages=worker.messages,
-                max_turns=MAX_REPAIR_TURNS,
+                max_turns=MAX_PACKAGER_TURNS,
             )
             or summary
         )

@@ -194,7 +194,7 @@ jobs:
               is_judge = low.endswith("-judge")
               base = low[:-6] if is_judge else low
               if is_judge:
-                  targets = ["gemma-4-26b-a4b-it", "gemini-3.5-flash-lite"]
+                  targets = ["gemini-3.5-flash-lite", "gemma-4-26b-a4b-it"]
               elif base == "gemma-4-26b":
                   targets = ["gemma-4-26b-a4b-it"]
               else:
@@ -202,8 +202,8 @@ jobs:
               stream = bool(raw.get("stream", False))
               if not stream:
                   max_tok = int(raw.get("max_completion_tokens") or raw.get("max_tokens") or 2048)
-                  read_sec = 45.0 if (not raw.get("tools") and max_tok <= 256) else (90.0 if (not raw.get("tools") and max_tok <= 1024) else 240.0)
-                  async with httpx.AsyncClient(timeout=httpx.Timeout(read_sec, connect=10.0)) as cl:
+                  read_sec = 45.0 if (not raw.get("tools") and max_tok <= 256) else (90.0 if (not raw.get("tools") and max_tok <= 1024) else 300.0)
+                  async with httpx.AsyncClient(timeout=httpx.Timeout(read_sec, connect=15.0)) as cl:
                       last = "no keys"
                       for wave in range(3):
                           cands = [(s, tm) for tm in targets for s in _slots(tm, 8)]
@@ -235,7 +235,7 @@ jobs:
                           if wave < 2:
                               await asyncio.sleep(15.0)
                       raise HTTPException(502, f"Upstreams failed: {last}")
-              cl = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0))
+              cl = httpx.AsyncClient(timeout=httpx.Timeout(480.0, connect=15.0))
               chosen = None; err_400 = None; last = "no keys"
               for wave in range(3):
                   cands = [(s, tm) for tm in targets for s in _slots(tm, 8)]
@@ -246,7 +246,7 @@ jobs:
                       try:
                           r = await asyncio.wait_for(
                               cl.send(cl.build_request("POST", URL, headers={"Authorization": f"Bearer {KEYS[s]}", "Content-Type": "application/json"}, json=_clean(raw, tm)), stream=True),
-                              timeout=45.0,
+                              timeout=180.0,
                           )
                           print(f"[proxy] slot={s} model={tm} stream=True status={r.status_code} dt={time.time()-t_req:.2f}s", flush=True)
                           if r.status_code == 200:
