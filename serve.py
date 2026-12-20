@@ -50,7 +50,7 @@ VERIFY_EFFORT = _cap_effort(os.environ.get("VERIFY_EFFORT", be.EFFORT))
 PACKAGE_EFFORT = _cap_effort(os.environ.get("PACKAGE_EFFORT", "medium"))
 DISCOVERY_TURNS = int(os.environ.get("DISCOVERY_TURNS", "2"))
 MAX_PLANNER_TURNS = int(os.environ.get("MAX_PLANNER_TURNS", "2"))
-MAX_WORKER_TURNS = int(os.environ.get("MAX_WORKER_TURNS", "16"))
+MAX_WORKER_TURNS = int(os.environ.get("MAX_WORKER_TURNS", "11"))
 MAX_VERIFY_TURNS = int(os.environ.get("MAX_VERIFY_TURNS", "2"))
 MAX_REPAIR_TURNS = int(os.environ.get("MAX_REPAIR_TURNS", "4"))
 MAX_PACKAGER_TURNS = int(os.environ.get("MAX_PACKAGER_TURNS", "3"))
@@ -329,9 +329,9 @@ class ParetoRoleAgent(be.Agent):
                 rem_phase = max(0, int((left - self.finish_margin) // 60))
                 self.messages[-1]["content"] += f"\n[{rem_phase} minutes left in {self.role} phase]"
             if self.role in ("worker", "repair"):
-                if self.role == "worker" and phase_turns == 6:
+                if self.role == "worker" and phase_turns == 4:
                     self.messages[-1]["content"] += (
-                        "\n[DELIVERABLE CHECKPOINT (TURN 6): Create/populate initial real deliverables "
+                        "\n[DELIVERABLE CHECKPOINT (TURN 4): Create/populate initial real deliverables "
                         "at the exact paths in `[DELIVERABLE PATHS & FORMATS]` now — do not defer file creation to the end.]"
                     )
                 elif max_turns is not None and phase_turns == max(1, max_turns - 3):
@@ -404,7 +404,7 @@ async def _solve_impl(session: taskbridge.Session) -> str:
             f"{ledger}\n"
             "---\n"
             "Execution discipline:\n"
-            "1. Use the Planner's `[WORKSPACE INVENTORY]` directly — do NOT re-run redundant `ls`/`find` commands.\n"
+            "1. Use the Planner's `[WORKSPACE INVENTORY]` directly — do NOT re-run redundant `ls`/`find` commands, and NEVER call `read_file` on many files one by one (batch file parsing into 1-2 `python3` scripts via `bash`).\n"
             "2. Batch data extraction and engineering calculations into comprehensive Python scripts (`python3`).\n"
             "3. Write a complete, valid first version of EVERY required deliverable on disk (including exact target paths such as output/submission.zip, output/solution.py, submission/model.ifc, or files under /filesystem or /app/output — many graders ignore final_message.md and score 0 if target files are missing!) by Turn 3, then refine and re-verify in place."
         )
@@ -524,11 +524,15 @@ async def _solve_impl(session: taskbridge.Session) -> str:
                 or summary
             )
     except _DailyQuotaAbort:
-        return (
+        base_msg = (
             summary
             or session.final_message
             or "Completed available engineering steps prior to upstream daily quota exhaustion; see workspace deliverables."
         )
+        if "daily quota exhaust" not in base_msg.lower():
+            base_msg += "\n\n[Note: interrupted by upstream daily quota exhaustion prior to final verification.]"
+        session.final_message = base_msg
+        return base_msg
 
     return summary or session.final_message
 
