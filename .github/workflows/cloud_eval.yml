@@ -42,6 +42,15 @@ jobs:
           haskell: true
           swap-storage: false
 
+      - name: Add 10 GB swap and protect runner listener from OOM
+        run: |
+          sudo fallocate -l 10G /swapfile_ple || sudo dd if=/dev/zero of=/swapfile_ple bs=1M count=10240
+          sudo chmod 600 /swapfile_ple
+          sudo mkswap /swapfile_ple
+          sudo swapon /swapfile_ple
+          sudo sysctl -w vm.oom_kill_allocating_task=1 || true
+          free -h
+
       - name: Checkout harness repository
         uses: actions/checkout@v4
         with:
